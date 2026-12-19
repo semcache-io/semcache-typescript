@@ -1,5 +1,9 @@
 # @semcache/sdk
 
+[![CI](https://github.com/semcache-io/semcache-typescript/actions/workflows/ci.yml/badge.svg)](https://github.com/semcache-io/semcache-typescript/actions/workflows/ci.yml)
+[![npm](https://img.shields.io/npm/v/%40semcache%2Fsdk.svg)](https://www.npmjs.com/package/@semcache/sdk)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 Official zero-dependency TypeScript SDK for [Semcache](https://semcache.io) — semantic and exact caching for LLM, RAG, and AI agent responses.
 
 - **Zero runtime dependencies** — built on standard Web `fetch`, `AbortSignal`, and WebCrypto (`crypto.subtle`). Works in Node.js (>= 22) and modern browsers.
@@ -13,6 +17,23 @@ Official zero-dependency TypeScript SDK for [Semcache](https://semcache.io) — 
 npm install @semcache/sdk
 # or
 pnpm add @semcache/sdk
+```
+
+## Copyable Prompt for Your AI Coding Agent
+
+Paste this into Claude Code, Cursor, Codex, or your coding agent to integrate `@semcache/sdk` cleanly into an existing TypeScript or JavaScript app:
+
+```text
+Integrate the official Semcache TypeScript SDK (`@semcache/sdk`) to cache our repetitive LLM/RAG answers:
+
+1. Install `@semcache/sdk` (zero runtime dependencies, Node >= 22).
+2. Read `SEMCACHE_API_KEY` and `SEMCACHE_CACHE_ID` from environment variables (and optional `SEMCACHE_REGION` or `SEMCACHE_ENCRYPTION_KEY`); never hardcode keys.
+3. Create one shared `SemcacheClient`, scope a `CacheHandle` with `client.cache(cacheId, { defaultExpireInSeconds, keyring })`, and pin document/knowledge scopes via `cache.bundle(bundleId, bundleVersion)`.
+4. Wrap our LLM generation call with `bundle.getOrSet(question, async () => ({ answer }))` so cache hits return immediately and transient cache errors fail open to the live model call without breaking user requests.
+5. For RAG or document Q&A, compute a deterministic `bundleVersion` from `[name, content]` pairs using `bundleVersion(...)` instead of overwriting old versions in place.
+6. Return `{ answer, cacheable: false }` from the `produce` callback for errors, fallback responses, or user-specific private answers that must not be shared across callers.
+7. Respect SDK invariants: pass either `region` or `endpoint` (never both), and either `expireInSeconds` or `expireAt` (never both). Do not swallow `unauthorized`, `forbidden`, or `wrong_region` errors.
+8. Add/update unit tests covering cache hit, miss + store, `cacheable: false`, and graceful degradation, then run the project's test suite.
 ```
 
 ## Quickstart (Porcelain API)
@@ -184,6 +205,16 @@ if (!outcome.hit && outcome.degraded) {
 | `client.bundleVersions(cacheId, req, opts?)` | `POST /v1/caches/{cache_id}/versions` |
 
 Client-side auto-pagination (`iterEntries`, `iterBundles`, `iterBundleVersions`), `deleteBundles`, and `getOrSet` are also available directly on `SemcacheClient`.
+
+## Official Semcache Packages
+
+| Package | Registry | Repo |
+| --- | --- | --- |
+| TypeScript SDK (`@semcache/sdk`) | [npm](https://www.npmjs.com/package/@semcache/sdk) | [semcache-io/semcache-typescript](https://github.com/semcache-io/semcache-typescript) |
+| Python SDK (`semcache-sdk`) | [PyPI](https://pypi.org/project/semcache-sdk/) | [semcache-io/semcache-python](https://github.com/semcache-io/semcache-python) |
+| Rust SDK (`semcache-sdk`) | [crates.io](https://crates.io/crates/semcache-sdk) | [semcache-io/semcache-rust](https://github.com/semcache-io/semcache-rust) |
+| Go SDK (`semcache-go`) | [pkg.go.dev](https://pkg.go.dev/github.com/semcache-io/semcache-go) | [semcache-io/semcache-go](https://github.com/semcache-io/semcache-go) |
+| MCP Server (`@semcache/mcp`) | [npm](https://www.npmjs.com/package/@semcache/mcp) | [semcache-io/semcache-mcp](https://github.com/semcache-io/semcache-mcp) |
 
 For full API documentation, see [semcache.io/docs](https://semcache.io/docs).
 
