@@ -423,6 +423,21 @@ describe("@semcache/sdk porcelain handles and getOrSet", () => {
     }
     expect(entryIds).toEqual(["e1", "e2"]);
 
+    // allVersions: true on a version-pinned BundleHandle must omit bundle_version on the wire
+    await v2.listEntries({ allVersions: true, limit: 5 });
+    expect(calls.at(-1)?.body).toEqual({
+      bundle_id: "handbook",
+      all_versions: true,
+      limit: 5,
+    });
+    const allVerEntryIds: string[] = [];
+    for await (const e of v2.iterEntries({ allVersions: true })) {
+      allVerEntryIds.push(e.id);
+    }
+    expect(allVerEntryIds).toEqual(["e1", "e2"]);
+    expect(calls.at(-1)?.body.bundle_version).toBeUndefined();
+    expect(calls.at(-1)?.body.all_versions).toBe(true);
+
     // versions & iterVersions
     const vPage = await v2.versions({ limit: 1 });
     expect(vPage.items[0]?.bundleVersion).toBe("v1");

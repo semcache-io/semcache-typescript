@@ -551,7 +551,7 @@ export class BundleHandle {
     return this.cache.listEntries(
       {
         bundleId: this.bundleId,
-        bundleVersion: this.bundleVersion,
+        bundleVersion: opts?.allVersions ? undefined : this.bundleVersion,
         match: opts?.match,
         includeAnswers: opts?.includeAnswers,
         allVersions: opts?.allVersions,
@@ -567,7 +567,7 @@ export class BundleHandle {
     return this.cache.iterEntries(
       {
         bundleId: this.bundleId,
-        bundleVersion: this.bundleVersion,
+        bundleVersion: opts?.allVersions ? undefined : this.bundleVersion,
         match: opts?.match,
         includeAnswers: opts?.includeAnswers,
         allVersions: opts?.allVersions,
