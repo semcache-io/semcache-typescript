@@ -59,7 +59,6 @@ describe("@semcache/sdk porcelain handles and getOrSet", () => {
               cache_id: cacheId,
               encrypted: true,
               candidates: [],
-              threshold_applied: 0.85,
               reason: "no_entries",
             });
           }
@@ -76,7 +75,6 @@ describe("@semcache/sdk porcelain handles and getOrSet", () => {
                 matched_by: "exact_text",
               },
             ],
-            threshold_applied: 0.85,
           });
         }
         if (op === "entries") {
@@ -106,7 +104,6 @@ describe("@semcache/sdk porcelain handles and getOrSet", () => {
             cache_id: cacheId,
             encrypted: true,
             question: String(body.question),
-            threshold: 0.85,
             from: {
               bundle_version: String(body.from_version),
               candidate: stored.has(fromKey)
@@ -246,7 +243,6 @@ describe("@semcache/sdk porcelain handles and getOrSet", () => {
                     },
                   ]
                 : [],
-            threshold_applied: 0.85,
             reason: body.question === "hit?" ? undefined : "no_entries",
           });
         }
@@ -258,7 +254,6 @@ describe("@semcache/sdk porcelain handles and getOrSet", () => {
             cache_id: CID_A,
             encrypted: false,
             question: String(body.question),
-            threshold: 0.85,
             from: { bundle_version: String(body.from_version), reason: "no_entries" },
             to: { bundle_version: String(body.to_version), reason: "no_entries" },
           });
@@ -356,14 +351,13 @@ describe("@semcache/sdk porcelain handles and getOrSet", () => {
     });
 
     // get
-    const got = await v2.get("hit?", { k: 1, threshold: 0.9, consistent: true });
+    const got = await v2.get("hit?", { k: 1, consistent: true });
     expect(got.candidates[0]?.answer).toBe("cached-value");
     expect(calls.at(-1)?.body).toEqual({
       bundle_id: "handbook",
       bundle_version: "v2",
       question: "hit?",
       k: 1,
-      threshold: 0.9,
       consistent: true,
     });
 
@@ -396,7 +390,7 @@ describe("@semcache/sdk porcelain handles and getOrSet", () => {
     expect(calls.at(-1)).toEqual({ op: "delete-bundle", body: { bundle_id: "handbook" } });
 
     // diff
-    const d = await v2.diff("v1", "v2", "Q?", { threshold: 0.8 });
+    const d = await v2.diff("v1", "v2", "Q?");
     expect(d.from.bundleVersion).toBe("v1");
     expect(d.to.bundleVersion).toBe("v2");
     expect(calls.at(-1)?.body).toEqual({
@@ -404,7 +398,6 @@ describe("@semcache/sdk porcelain handles and getOrSet", () => {
       from_version: "v1",
       to_version: "v2",
       question: "Q?",
-      threshold: 0.8,
     });
 
     // listEntries & iterEntries
@@ -528,14 +521,12 @@ describe("@semcache/sdk porcelain handles and getOrSet", () => {
                 matched_by: "meaning",
               },
             ],
-            threshold_applied: 0.85,
           });
         }
         return jsonResp({
           cache_id: CID_A,
           encrypted: false,
           candidates: [],
-          threshold_applied: 0.85,
           reason: "no_match",
         });
       },
@@ -725,7 +716,6 @@ describe("@semcache/sdk porcelain handles and getOrSet", () => {
               matched_by: "exact_text",
             },
           ],
-          threshold_applied: 0.85,
         });
       },
     });

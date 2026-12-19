@@ -90,10 +90,10 @@ describe("public repository hygiene", () => {
     };
 
     expect(pkg.name).toBe("@semcache/sdk");
-    expect(pkg.version).toBe("0.1.0");
+    expect(pkg.version).toBe("0.2.0");
     expect(pkg.license).toBe("MIT");
     expect(pkg.dependencies).toBeUndefined();
-    expect(pkg.repository?.url).toBe("https://github.com/semcache-io/semcache-typescript.git");
+    expect(pkg.repository?.url).toBe("git+https://github.com/semcache-io/semcache-typescript.git");
     expect(pkg.homepage).toBe("https://semcache.io");
     expect(pkg.exports).toHaveProperty(".");
     expect(pkg.exports).toHaveProperty("./crypto");

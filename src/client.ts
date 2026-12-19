@@ -80,7 +80,6 @@ interface WireGetResponse {
   cache_id: string;
   encrypted: boolean;
   candidates: WireCandidate[];
-  threshold_applied: number;
   reason?: NoCandidatesReason;
 }
 
@@ -118,7 +117,6 @@ interface WireDiffResponse {
   cache_id: string;
   encrypted: boolean;
   question: string;
-  threshold: number;
   from: WireDiffSide;
   to: WireDiffSide;
   answer_changed?: boolean;
@@ -275,7 +273,6 @@ export class SemcacheClient implements PlumbingClient {
     };
     if (req.bundleVersion !== undefined) body.bundle_version = req.bundleVersion;
     if (req.k !== undefined) body.k = req.k;
-    if (req.threshold !== undefined) body.threshold = req.threshold;
     if (req.consistent) body.consistent = true;
 
     const wire = await postJson<WireGetResponse>({
@@ -309,7 +306,6 @@ export class SemcacheClient implements PlumbingClient {
       cacheId: wire.cache_id,
       encrypted: wire.encrypted,
       candidates,
-      thresholdApplied: wire.threshold_applied,
       reason: wire.reason,
     };
   }
@@ -596,7 +592,6 @@ export class SemcacheClient implements PlumbingClient {
       to_version: req.toVersion,
       question: req.question,
     };
-    if (req.threshold !== undefined) body.threshold = req.threshold;
 
     const wire = await postJson<WireDiffResponse>({
       fetchImpl: this.fetchImpl,
@@ -642,7 +637,6 @@ export class SemcacheClient implements PlumbingClient {
       cacheId: wire.cache_id,
       encrypted: wire.encrypted,
       question: wire.question,
-      threshold: wire.threshold,
       from,
       to,
       answerChanged,

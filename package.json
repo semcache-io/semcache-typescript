@@ -1,13 +1,13 @@
 {
   "name": "@semcache/sdk",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Zero-dependency TypeScript SDK for Semcache semantic caching.",
   "license": "MIT",
   "author": "Oonga Studio LTD",
   "homepage": "https://semcache.io",
   "repository": {
     "type": "git",
-    "url": "https://github.com/semcache-io/semcache-typescript.git"
+    "url": "git+https://github.com/semcache-io/semcache-typescript.git"
   },
   "bugs": {
     "url": "https://github.com/semcache-io/semcache-typescript/issues"

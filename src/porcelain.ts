@@ -187,7 +187,6 @@ export async function runGetOrSet(params: {
         bundleVersion: req.bundleVersion,
         question: req.question,
         k: 1,
-        threshold: req.threshold,
         consistent: req.consistent,
       },
       {
@@ -471,7 +470,6 @@ export class BundleHandle {
         bundleVersion: this.bundleVersion,
         question,
         k: opts?.k,
-        threshold: opts?.threshold,
         consistent: opts?.consistent,
       },
       opts,
@@ -505,7 +503,6 @@ export class BundleHandle {
         bundleId: this.bundleId,
         bundleVersion: this.bundleVersion,
         question,
-        threshold: opts?.threshold,
         consistent: opts?.consistent,
         signal: opts?.signal,
       },
@@ -541,7 +538,6 @@ export class BundleHandle {
         fromVersion,
         toVersion,
         question,
-        threshold: opts?.threshold,
       },
       opts,
     );

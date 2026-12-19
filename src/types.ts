@@ -104,7 +104,6 @@ export interface GetRequest {
   bundleVersion?: string;
   question: string;
   k?: number;
-  threshold?: number;
   consistent?: boolean;
 }
 
@@ -112,7 +111,6 @@ export interface GetResponse {
   cacheId: string;
   encrypted: boolean;
   candidates: Candidate[];
-  thresholdApplied: number;
   reason?: NoCandidatesReason;
 }
 
@@ -235,7 +233,6 @@ export interface DiffRequest {
   fromVersion: string;
   toVersion: string;
   question: string;
-  threshold?: number;
 }
 
 export interface DiffSide {
@@ -249,7 +246,6 @@ export interface DiffResponse {
   cacheId: string;
   encrypted: boolean;
   question: string;
-  threshold: number;
   from: DiffSide;
   to: DiffSide;
   answerChanged?: boolean;
@@ -267,7 +263,6 @@ export interface GetOrSetRequest {
   bundleId: string;
   bundleVersion?: string;
   question: string;
-  threshold?: number;
   consistent?: boolean;
   signal?: AbortSignal;
 }
@@ -298,7 +293,6 @@ export type GetOrSetOutcome =
 
 export interface BundleGetOptions extends CallOptions {
   k?: number;
-  threshold?: number;
   consistent?: boolean;
 }
 
@@ -311,13 +305,10 @@ export interface BundleSetOptions extends CallOptions {
 }
 
 export interface BundleGetOrSetOptions extends CallOptions {
-  threshold?: number;
   consistent?: boolean;
 }
 
-export interface BundleDiffOptions extends CallOptions {
-  threshold?: number;
-}
+export type BundleDiffOptions = CallOptions;
 
 export interface BundleListEntriesOptions extends CallOptions {
   match?: string;

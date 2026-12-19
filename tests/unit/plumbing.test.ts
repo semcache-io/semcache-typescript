@@ -128,7 +128,6 @@ describe("@semcache/sdk plumbing", () => {
                 matched_by: "meaning",
               },
             ],
-            threshold_applied: 0.85,
           });
         }
         if (op === "delete" || op === "delete-bundle") {
@@ -185,7 +184,6 @@ describe("@semcache/sdk plumbing", () => {
           cache_id: CID,
           encrypted: false,
           question: "Q?",
-          threshold: 0.9,
           from: {
             bundle_version: "v1",
             candidate: {
@@ -236,7 +234,6 @@ describe("@semcache/sdk plumbing", () => {
       bundleVersion: "v2",
       question: "Q?",
       k: 2,
-      threshold: 0.9,
       consistent: true,
     });
     expect(getRes.candidates[0]).toEqual({
@@ -252,7 +249,6 @@ describe("@semcache/sdk plumbing", () => {
       bundle_version: "v2",
       question: "Q?",
       k: 2,
-      threshold: 0.9,
       consistent: true,
     });
 
@@ -322,7 +318,6 @@ describe("@semcache/sdk plumbing", () => {
       fromVersion: "v1",
       toVersion: "v2",
       question: "Q?",
-      threshold: 0.9,
     });
     expect(diffRes.answerChanged).toBe(true);
     expect(diffRes.from.candidate?.answer).toBe("Old");
@@ -332,7 +327,6 @@ describe("@semcache/sdk plumbing", () => {
       from_version: "v1",
       to_version: "v2",
       question: "Q?",
-      threshold: 0.9,
     });
   });
 
@@ -469,7 +463,6 @@ describe("@semcache/sdk plumbing", () => {
             cache_id: CID,
             encrypted: false,
             candidates: [],
-            threshold_applied: 0.85,
             reason: "no_entries",
           });
         }
@@ -576,7 +569,7 @@ describe("@semcache/sdk plumbing", () => {
               detail: "validation failed",
               fields: [
                 { field: "question", message: "must not be empty" },
-                { field: "threshold", message: "must be in [0, 1]" },
+                { field: "k", message: "must be >= 1" },
               ],
               request_id: "req-arr",
             },
@@ -603,7 +596,7 @@ describe("@semcache/sdk plumbing", () => {
         if (mode === "plain_405") {
           return new Response("Method Not Allowed", { status: 405 });
         }
-        return jsonResp({ cache_id: CID, encrypted: false, candidates: [], threshold_applied: 0.85 });
+        return jsonResp({ cache_id: CID, encrypted: false, candidates: [] });
       },
     });
 
@@ -627,7 +620,7 @@ describe("@semcache/sdk plumbing", () => {
       requestId: "req-arr",
       fields: [
         { field: "question", message: "must not be empty" },
-        { field: "threshold", message: "must be in [0, 1]" },
+        { field: "k", message: "must be >= 1" },
       ],
     });
 
@@ -716,7 +709,6 @@ describe("@semcache/sdk plumbing", () => {
                 matched_by: "meaning",
               },
             ],
-            threshold_applied: 0.85,
           });
         }
         if (op === "entries") {
@@ -755,7 +747,6 @@ describe("@semcache/sdk plumbing", () => {
           cache_id: CID,
           encrypted: true,
           question: "Q?",
-          threshold: 0.85,
           from: {
             bundle_version: "v1",
             candidate: {
@@ -1015,7 +1006,6 @@ describe("@semcache/sdk plumbing", () => {
             cache_id: CID,
             encrypted: false,
             candidates: [],
-            threshold_applied: 0.85,
             reason: "no_entries",
           });
         }
@@ -1110,5 +1100,84 @@ describe("@semcache/sdk plumbing", () => {
 
     expect(seenCursors).toEqual(["resume-0"]);
     expect(collected).toEqual(["a"]);
+  });
+
+  it("should never send a threshold property on the wire for get or diff and omit threshold fields from responses", async () => {
+    const sent: Array<{ op: string; body: Record<string, unknown> }> = [];
+    const client = new SemcacheClient({
+      endpoint: "http://localhost:8080",
+      fetch: async (input, init) => {
+        const op = String(input).split("/").pop()!;
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        sent.push({ op, body });
+        if (op === "get") {
+          return jsonResp({
+            cache_id: CID,
+            encrypted: false,
+            candidates: [],
+            reason: "no_entries",
+          });
+        }
+        if (op === "diff") {
+          return jsonResp({
+            cache_id: CID,
+            encrypted: false,
+            question: "Q?",
+            from: { bundle_version: "v1", reason: "no_entries" },
+            to: { bundle_version: "v2", reason: "no_entries" },
+          });
+        }
+        return jsonResp({ cache_id: CID, stored: true, etag: "aa".repeat(32), revision: 1 });
+      },
+    });
+
+    const getRes = await client.get(
+      CID,
+      {
+        bundleId: "b1",
+        bundleVersion: "v1",
+        question: "Q?",
+        k: 2,
+        consistent: true,
+        ...({ threshold: 0.9 } as Record<string, unknown>),
+      } as Parameters<SemcacheClient["get"]>[1],
+    );
+    const diffRes = await client.diff(
+      CID,
+      {
+        bundleId: "b1",
+        fromVersion: "v1",
+        toVersion: "v2",
+        question: "Q?",
+        ...({ threshold: 0.9 } as Record<string, unknown>),
+      } as Parameters<SemcacheClient["diff"]>[1],
+    );
+
+    const bundle = client.cache(CID).bundle("b1", "v1");
+    await bundle.get("Q?", {
+      k: 1,
+      consistent: true,
+      ...({ threshold: 0.85 } as Record<string, unknown>),
+    } as Parameters<typeof bundle.get>[1]);
+    await bundle.diff(
+      "v1",
+      "v2",
+      "Q?",
+      ({ threshold: 0.85 } as Record<string, unknown>) as Parameters<typeof bundle.diff>[3],
+    );
+    await bundle.getOrSet(
+      "Q?",
+      async () => ({ answer: "A", cacheable: false }),
+      ({ threshold: 0.85 } as Record<string, unknown>) as Parameters<typeof bundle.getOrSet>[2],
+    );
+
+    const getAndDiffCalls = sent.filter((c) => c.op === "get" || c.op === "diff");
+    expect(getAndDiffCalls).toHaveLength(5);
+    for (const call of getAndDiffCalls) {
+      expect("threshold" in call.body).toBe(false);
+    }
+
+    expect("thresholdApplied" in getRes).toBe(false);
+    expect("threshold" in diffRes).toBe(false);
   });
 });
