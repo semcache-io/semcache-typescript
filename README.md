@@ -1,0 +1,192 @@
+# @semcache/sdk
+
+Official zero-dependency TypeScript SDK for [Semcache](https://semcache.io) — semantic and exact caching for LLM, RAG, and AI agent responses.
+
+- **Zero runtime dependencies** — built on standard Web `fetch`, `AbortSignal`, and WebCrypto (`crypto.subtle`). Works in Node.js (>= 22) and modern browsers.
+- **Ergonomic Porcelain handles** — bind your `cacheId`, `bundleId`, `bundleVersion`, default TTL, and encryption keyring once with `client.cache(...).bundle(...)`.
+- **Full Plumbing API** — direct typed access to all 9 Semcache HTTP endpoints with automatic retries, bounded timeouts, and client-side validation.
+- **Client-side AES-256-GCM encryption** — encrypt answers locally before they leave your application with seamless key rotation.
+
+## Install
+
+```bash
+npm install @semcache/sdk
+# or
+pnpm add @semcache/sdk
+```
+
+## Quickstart (Porcelain API)
+
+Scope a `CacheHandle` and `BundleHandle` once, then wrap your LLM call with `getOrSet`:
+
+```ts
+import { SemcacheClient } from "@semcache/sdk";
+
+const client = new SemcacheClient({
+  apiKey: process.env.SEMCACHE_API_KEY,
+});
+
+const cache = client.cache("01960000-0000-7000-8000-000000000001", {
+  defaultExpireInSeconds: 3600,
+});
+
+const handbook = cache.bundle("employee-handbook", "v2026.1");
+
+const result = await handbook.getOrSet(
+  "How many days do I have to submit travel expenses?",
+  async () => {
+    const answer = await callYourLLM("How many days do I have to submit travel expenses?");
+    return { answer }; // cacheable defaults to true; uses cache's defaultExpireInSeconds
+  },
+);
+
+console.log(result.answer, { hit: result.hit, degraded: result.degraded });
+```
+
+## TTL & Caching Control
+
+Set a default TTL on a `CacheHandle`, override it per answer with `expireInSeconds` or `expireAt` (mutually exclusive), or skip storing an answer by returning `cacheable: false`:
+
+```ts
+const outcome = await handbook.getOrSet(
+  "What is today's exchange rate?",
+  async () => ({
+    answer: await fetchLiveAnswer(),
+    cacheable: false, // return the answer to the user without caching it
+  }),
+);
+
+// Explicit per-answer expiration overrides defaultExpireInSeconds:
+await handbook.getOrSet("Summarize Q1 results", async () => ({
+  answer: "$42.5M revenue",
+  expireAt: new Date("2026-07-01T00:00:00Z"),
+}));
+```
+
+## Versioning, Diffs & Auto-Pagination
+
+Use `bundleVersion` to compute a deterministic, order-independent fingerprint across one or more documents. Pin handles to new versions with `.version()`, compare answers across versions with `.diff()`, and stream paginated results with async iterators:
+
+```ts
+import { bundleVersion } from "@semcache/sdk";
+
+const v1 = await bundleVersion([
+  ["policy.md", policyV1Text],
+  ["faq.md", faqV1Text],
+]);
+const v2 = await bundleVersion([
+  ["faq.md", faqV2Text],
+  ["policy.md", policyV2Text],
+]);
+
+const bundleV1 = cache.bundle("support-docs", v1);
+const bundleV2 = bundleV1.version(v2);
+
+await bundleV2.set("What is the refund window?", "30 days from purchase.");
+
+const diff = await bundleV2.diff(v1, v2, "What is the refund window?");
+console.log("Answer changed:", diff.answerChanged);
+
+for await (const entry of bundleV2.iterEntries({ includeAnswers: true })) {
+  console.log(entry.question, "->", entry.answer);
+}
+
+for await (const ver of bundleV2.iterVersions()) {
+  console.log(ver.bundleVersion, ver.firstSeenAt);
+}
+
+// Batch-delete multiple bundles with bounded concurrency:
+const deletions = await cache.deleteBundles(["old-doc-1", "old-doc-2"], {
+  concurrency: 4,
+});
+```
+
+## Client-Side Encryption
+
+Semcache supports zero-knowledge client-side AES-256-GCM encryption: answers are encrypted locally before reaching Semcache, and encryption keys never leave your application.
+
+```ts
+import { Keyring, SemcacheClient } from "@semcache/sdk";
+
+// Generate a new 256-bit key once and store it in your secret manager:
+const keyBase64 = Keyring.generateKeyBase64();
+
+// Rotate keys seamlessly by passing previous keys for decryption:
+const keyring = new Keyring(process.env.SEMCACHE_KEY_CURRENT!, [
+  process.env.SEMCACHE_KEY_PREVIOUS!,
+]);
+
+// Configure on the client or per CacheHandle:
+const client = new SemcacheClient({ apiKey: process.env.SEMCACHE_API_KEY });
+const encryptedCache = client.cache("01960000-0000-7000-8000-000000000001", {
+  keyring,
+});
+
+await encryptedCache.bundle("contracts", "v1").set(
+  "What is the termination notice period?",
+  "60 days written notice.",
+);
+```
+
+Low-level helpers (`Keyring`, `deriveKeyId`, `encryptAnswer`, `decryptAnswer`, `bundleVersion`, `encodeBase64`, `decodeBase64`) are also available via the dedicated `@semcache/sdk/crypto` entrypoint.
+
+## Multi-Region
+
+By default `SemcacheClient` connects to `https://api.semcache.io`. Pin requests to a specific region with `region` (mutually exclusive with `endpoint`), or discover available regions dynamically:
+
+```ts
+import { SemcacheClient } from "@semcache/sdk";
+
+const discovery = new SemcacheClient({ apiKey: process.env.SEMCACHE_API_KEY });
+const { globalEndpoint, regions } = await discovery.listRegions();
+console.log(globalEndpoint, regions.map((r) => r.id));
+
+const euClient = new SemcacheClient({
+  region: "eu-central-1",
+  apiKey: process.env.SEMCACHE_API_KEY,
+});
+```
+
+If a cache lives in a different region, Semcache returns HTTP `421` (`error.kind === "wrong_region"`) with `error.region` and `error.endpoint`. This error is neither retried nor silently degraded so misrouted clients fail loudly.
+
+## Graceful Degradation & Error Handling
+
+All API and transport failures throw `SemcacheError` with structured metadata (`kind`, `status`, `detail`, `fields`, `requestId`, `retryAfterMs`, `region`, `endpoint`) plus `isRetryable()` and `isDegradable()` helpers.
+
+During `getOrSet`:
+- Transient lookup failures (`unavailable`, `rate_limited`, `deadline_exceeded` when not aborted by the caller) degrade cleanly to your `produce` callback, returning `{ hit: false, degraded: true, stored: false, answer, degradeError }`.
+- Non-degradable errors (`unauthorized`, `forbidden`, `wrong_region`, `invalid_input`) and caller `AbortSignal` cancellations propagate immediately.
+- Best-effort `set` failures after producing an answer return your produced answer with `{ stored: false, storeError }`.
+
+```ts
+const outcome = await handbook.getOrSet("Q?", async () => ({ answer: "Fresh answer" }));
+if (!outcome.hit && outcome.degraded) {
+  console.warn("Cache lookup degraded:", outcome.degradeError?.kind);
+} else if (!outcome.hit && outcome.storeError) {
+  console.warn("Cache write failed:", outcome.storeError.kind);
+}
+```
+
+## Plumbing API
+
+`SemcacheClient` exposes direct methods for all 9 public endpoints when you want explicit control over every request:
+
+| Method | Endpoint |
+| --- | --- |
+| `client.listRegions(opts?)` | `GET /v1/regions` |
+| `client.get(cacheId, req, opts?)` | `POST /v1/caches/{cache_id}/get` |
+| `client.set(cacheId, req, opts?)` | `POST /v1/caches/{cache_id}/set` |
+| `client.delete(cacheId, req, opts?)` | `POST /v1/caches/{cache_id}/delete` |
+| `client.deleteBundle(cacheId, bundleId, opts?)` | `POST /v1/caches/{cache_id}/delete-bundle` |
+| `client.diff(cacheId, req, opts?)` | `POST /v1/caches/{cache_id}/diff` |
+| `client.listEntries(cacheId, req?, opts?)` | `POST /v1/caches/{cache_id}/entries` |
+| `client.listBundles(cacheId, req?, opts?)` | `POST /v1/caches/{cache_id}/bundles` |
+| `client.bundleVersions(cacheId, req, opts?)` | `POST /v1/caches/{cache_id}/versions` |
+
+Client-side auto-pagination (`iterEntries`, `iterBundles`, `iterBundleVersions`), `deleteBundles`, and `getOrSet` are also available directly on `SemcacheClient`.
+
+For full API documentation, see [semcache.io/docs](https://semcache.io/docs).
+
+## License
+
+MIT © 2026 Oonga Studio LTD

@@ -1,0 +1,603 @@
+import type { Keyring } from "./crypto.js";
+import {
+  SemcacheError,
+  type BundleDiffOptions,
+  type BundleGetOptions,
+  type BundleGetOrSetOptions,
+  type BundleListEntriesOptions,
+  type BundleSetOptions,
+  type BundleSummaryRecord,
+  type BundleVersionRecord,
+  type BundleVersionsOptions,
+  type CacheOptions,
+  type CallOptions,
+  type DeleteBundleResponse,
+  type DeleteBundlesOptions,
+  type DeleteBundlesResult,
+  type DeleteRequest,
+  type DeleteResponse,
+  type DiffRequest,
+  type DiffResponse,
+  type EntryRecord,
+  type GetOrSetOutcome,
+  type GetOrSetRequest,
+  type GetRequest,
+  type GetResponse,
+  type ListBundlesRequest,
+  type ListEntriesRequest,
+  type ListEntriesResponse,
+  type Page,
+  type ProducedAnswer,
+  type SetRequest,
+  type SetResponse,
+  type VersionsRequest,
+} from "./types.js";
+import {
+  validateConcurrency,
+  validateDefaultExpireInSeconds,
+  validateNonEmptyString,
+  validateTtl,
+} from "./validation.js";
+
+/**
+ * Minimal plumbing surface required by porcelain handles and helpers.
+ * Implemented by `SemcacheClient`.
+ */
+export interface PlumbingClient {
+  readonly defaultGetTimeoutMs: number;
+  get(cacheId: string, req: GetRequest, opts?: CallOptions): Promise<GetResponse>;
+  set(cacheId: string, req: SetRequest, opts?: CallOptions): Promise<SetResponse>;
+  delete(cacheId: string, req: DeleteRequest, opts?: CallOptions): Promise<DeleteResponse>;
+  deleteBundle(cacheId: string, bundleId: string, opts?: CallOptions): Promise<DeleteBundleResponse>;
+  diff(cacheId: string, req: DiffRequest, opts?: CallOptions): Promise<DiffResponse>;
+  listEntries(
+    cacheId: string,
+    req?: ListEntriesRequest,
+    opts?: CallOptions,
+  ): Promise<ListEntriesResponse>;
+  listBundles(
+    cacheId: string,
+    req?: ListBundlesRequest,
+    opts?: CallOptions,
+  ): Promise<Page<BundleSummaryRecord>>;
+  bundleVersions(
+    cacheId: string,
+    req: VersionsRequest,
+    opts?: CallOptions,
+  ): Promise<Page<BundleVersionRecord>>;
+}
+
+function abortError(): SemcacheError {
+  return new SemcacheError({
+    kind: "deadline_exceeded",
+    status: 504,
+    detail: "request aborted by caller",
+  });
+}
+
+function combineSignals(a?: AbortSignal, b?: AbortSignal): AbortSignal | undefined {
+  if (a && b && a !== b) {
+    return AbortSignal.any([a, b]);
+  }
+  return a ?? b;
+}
+
+/**
+ * Auto-paginates cursor-based responses into an async generator, stopping cleanly on an empty or
+ * repeated cursor or when `signal` is aborted.
+ */
+export async function* paginate<T>(
+  fetchPage: (cursor: string | undefined) => Promise<{ items: T[]; nextCursor?: string }>,
+  initialCursor?: string,
+  signal?: AbortSignal,
+): AsyncGenerator<T, void, undefined> {
+  let cursor = initialCursor;
+  const seenCursors = new Set<string>();
+  if (cursor !== undefined && cursor !== "") {
+    seenCursors.add(cursor);
+  }
+
+  while (true) {
+    if (signal?.aborted) {
+      throw abortError();
+    }
+
+    const page = await fetchPage(cursor);
+    for (const item of page.items) {
+      if (signal?.aborted) {
+        throw abortError();
+      }
+      yield item;
+    }
+
+    const next = page.nextCursor;
+    if (!next || seenCursors.has(next)) {
+      return;
+    }
+    seenCursors.add(next);
+    cursor = next;
+  }
+}
+
+export async function runDeleteBundles(
+  client: PlumbingClient,
+  cacheId: string,
+  bundleIds: ReadonlyArray<string>,
+  opts?: DeleteBundlesOptions,
+): Promise<DeleteBundlesResult[]> {
+  validateNonEmptyString("cacheId", cacheId);
+  const limit = validateConcurrency(opts?.concurrency);
+  if (bundleIds.length === 0) return [];
+
+  const results: DeleteBundlesResult[] = new Array(bundleIds.length);
+  let nextIdx = 0;
+
+  const worker = async (): Promise<void> => {
+    while (true) {
+      const idx = nextIdx++;
+      if (idx >= bundleIds.length) return;
+      const bundleId = bundleIds[idx]!;
+      try {
+        const res = await client.deleteBundle(cacheId, bundleId, {
+          signal: opts?.signal,
+          timeoutMs: opts?.timeoutMs,
+        });
+        results[idx] = { bundleId, deleted: res.deleted };
+      } catch (err) {
+        results[idx] = {
+          bundleId,
+          error:
+            err instanceof SemcacheError
+              ? err
+              : new SemcacheError({
+                  kind: "internal",
+                  status: 500,
+                  detail: err instanceof Error ? err.message : String(err),
+                }),
+        };
+      }
+    }
+  };
+
+  const workers = Array.from({ length: Math.min(limit, bundleIds.length) }, () => worker());
+  await Promise.all(workers);
+  return results;
+}
+
+export async function runGetOrSet(params: {
+  client: PlumbingClient;
+  cacheId: string;
+  req: GetOrSetRequest;
+  produce: () => ProducedAnswer | Promise<ProducedAnswer>;
+  opts?: CallOptions;
+  defaultExpireInSeconds?: number;
+}): Promise<GetOrSetOutcome> {
+  const { client, cacheId, req, produce, opts, defaultExpireInSeconds } = params;
+  const signal = combineSignals(req.signal, opts?.signal);
+  const lookupTimeoutMs = opts?.timeoutMs ?? client.defaultGetTimeoutMs;
+
+  let degraded = false;
+  let degradeError: SemcacheError | undefined;
+
+  try {
+    const res = await client.get(
+      cacheId,
+      {
+        bundleId: req.bundleId,
+        bundleVersion: req.bundleVersion,
+        question: req.question,
+        k: 1,
+        threshold: req.threshold,
+        consistent: req.consistent,
+      },
+      {
+        timeoutMs: lookupTimeoutMs,
+        signal,
+        keyring: opts?.keyring,
+      },
+    );
+    const best = res.candidates[0];
+    if (best) {
+      return {
+        hit: true,
+        degraded: false,
+        answer: best.answer,
+        matchedQuestion: best.question,
+        etag: best.etag,
+        revision: best.revision,
+        probability: best.probability,
+        matchedBy: best.matchedBy,
+      };
+    }
+  } catch (err) {
+    if (!(err instanceof SemcacheError) || !err.isDegradable() || signal?.aborted) {
+      throw err;
+    }
+    degraded = true;
+    degradeError = err;
+  }
+
+  const produced = await produce();
+  validateTtl(produced.expireInSeconds, produced.expireAt);
+
+  const cacheable = produced.cacheable ?? true;
+  if (degraded) {
+    return {
+      hit: false,
+      degraded: true,
+      answer: produced.answer,
+      stored: false,
+      degradeError,
+    };
+  }
+  if (!cacheable) {
+    return {
+      hit: false,
+      degraded: false,
+      answer: produced.answer,
+      stored: false,
+    };
+  }
+
+  const expireInSeconds =
+    produced.expireInSeconds === undefined && produced.expireAt === undefined
+      ? defaultExpireInSeconds
+      : produced.expireInSeconds;
+
+  let stored = false;
+  let etag: string | undefined;
+  let revision: number | undefined;
+  let storeError: SemcacheError | undefined;
+
+  try {
+    const setRes = await client.set(
+      cacheId,
+      {
+        bundleId: req.bundleId,
+        bundleVersion: req.bundleVersion,
+        question: req.question,
+        answer: produced.answer,
+        expireInSeconds,
+        expireAt: produced.expireAt,
+      },
+      {
+        signal,
+        keyring: opts?.keyring,
+      },
+    );
+    stored = setRes.stored;
+    etag = setRes.etag;
+    revision = setRes.revision;
+  } catch (err) {
+    if (err instanceof SemcacheError) {
+      stored = false;
+      storeError = err;
+    } else {
+      throw err;
+    }
+  }
+
+  const outcome: Extract<GetOrSetOutcome, { hit: false }> = {
+    hit: false,
+    degraded: false,
+    answer: produced.answer,
+    stored,
+  };
+  if (etag !== undefined) outcome.etag = etag;
+  if (revision !== undefined) outcome.revision = revision;
+  if (storeError !== undefined) outcome.storeError = storeError;
+  return outcome;
+}
+
+/**
+ * Cache-scoped porcelain handle bound to a single `cacheId`, with optional per-cache `keyring`
+ * and `defaultExpireInSeconds`.
+ */
+export class CacheHandle {
+  readonly cacheId: string;
+  readonly keyring?: Keyring;
+  readonly defaultExpireInSeconds?: number;
+  private readonly client: PlumbingClient;
+
+  constructor(client: PlumbingClient, cacheId: string, opts?: CacheOptions) {
+    this.client = client;
+    this.cacheId = validateNonEmptyString("cacheId", cacheId);
+    this.keyring = opts?.keyring;
+    if (opts?.defaultExpireInSeconds !== undefined) {
+      this.defaultExpireInSeconds = validateDefaultExpireInSeconds(opts.defaultExpireInSeconds);
+    }
+  }
+
+  private mergeCallOptions(opts?: CallOptions): CallOptions | undefined {
+    const keyring = opts?.keyring ?? this.keyring;
+    if (!opts && keyring === undefined) return undefined;
+    return {
+      signal: opts?.signal,
+      timeoutMs: opts?.timeoutMs,
+      keyring,
+    };
+  }
+
+  get(req: GetRequest, opts?: CallOptions): Promise<GetResponse> {
+    return this.client.get(this.cacheId, req, this.mergeCallOptions(opts));
+  }
+
+  async set(req: SetRequest, opts?: CallOptions): Promise<SetResponse> {
+    validateTtl(req.expireInSeconds, req.expireAt);
+    const effectiveReq: SetRequest =
+      req.expireInSeconds === undefined &&
+      req.expireAt === undefined &&
+      this.defaultExpireInSeconds !== undefined
+        ? { ...req, expireInSeconds: this.defaultExpireInSeconds }
+        : req;
+    return this.client.set(this.cacheId, effectiveReq, this.mergeCallOptions(opts));
+  }
+
+  getOrSet(
+    req: GetOrSetRequest,
+    produce: () => ProducedAnswer | Promise<ProducedAnswer>,
+    opts?: CallOptions,
+  ): Promise<GetOrSetOutcome> {
+    return runGetOrSet({
+      client: this.client,
+      cacheId: this.cacheId,
+      req,
+      produce,
+      opts: this.mergeCallOptions(opts),
+      defaultExpireInSeconds: this.defaultExpireInSeconds,
+    });
+  }
+
+  delete(req: DeleteRequest, opts?: CallOptions): Promise<DeleteResponse> {
+    return this.client.delete(this.cacheId, req, opts);
+  }
+
+  deleteBundle(bundleId: string, opts?: CallOptions): Promise<DeleteBundleResponse> {
+    return this.client.deleteBundle(this.cacheId, bundleId, opts);
+  }
+
+  deleteBundles(
+    bundleIds: ReadonlyArray<string>,
+    opts?: DeleteBundlesOptions,
+  ): Promise<DeleteBundlesResult[]> {
+    return runDeleteBundles(this.client, this.cacheId, bundleIds, opts);
+  }
+
+  diff(req: DiffRequest, opts?: CallOptions): Promise<DiffResponse> {
+    return this.client.diff(this.cacheId, req, this.mergeCallOptions(opts));
+  }
+
+  listEntries(req: ListEntriesRequest = {}, opts?: CallOptions): Promise<ListEntriesResponse> {
+    return this.client.listEntries(this.cacheId, req, this.mergeCallOptions(opts));
+  }
+
+  iterEntries(
+    req: ListEntriesRequest = {},
+    opts?: CallOptions,
+  ): AsyncGenerator<EntryRecord, void, undefined> {
+    const mergedOpts = this.mergeCallOptions(opts);
+    return paginate(
+      (cursor) =>
+        this.client.listEntries(
+          this.cacheId,
+          cursor === undefined ? req : { ...req, cursor },
+          mergedOpts,
+        ),
+      req.cursor,
+      mergedOpts?.signal,
+    );
+  }
+
+  listBundles(
+    req: ListBundlesRequest = {},
+    opts?: CallOptions,
+  ): Promise<Page<BundleSummaryRecord>> {
+    return this.client.listBundles(this.cacheId, req, opts);
+  }
+
+  iterBundles(
+    req: ListBundlesRequest = {},
+    opts?: CallOptions,
+  ): AsyncGenerator<BundleSummaryRecord, void, undefined> {
+    return paginate(
+      (cursor) =>
+        this.client.listBundles(
+          this.cacheId,
+          cursor === undefined ? req : { ...req, cursor },
+          opts,
+        ),
+      req.cursor,
+      opts?.signal,
+    );
+  }
+
+  bundleVersions(
+    req: VersionsRequest,
+    opts?: CallOptions,
+  ): Promise<Page<BundleVersionRecord>> {
+    return this.client.bundleVersions(this.cacheId, req, opts);
+  }
+
+  iterBundleVersions(
+    req: VersionsRequest,
+    opts?: CallOptions,
+  ): AsyncGenerator<BundleVersionRecord, void, undefined> {
+    return paginate(
+      (cursor) =>
+        this.client.bundleVersions(
+          this.cacheId,
+          cursor === undefined ? req : { ...req, cursor },
+          opts,
+        ),
+      req.cursor,
+      opts?.signal,
+    );
+  }
+
+  bundle(bundleId: string, bundleVersion?: string): BundleHandle {
+    return new BundleHandle(this, bundleId, bundleVersion);
+  }
+}
+
+/**
+ * Bundle-scoped porcelain handle bound to a `(cacheId, bundleId, optional bundleVersion)`.
+ * Calling `.version(nextVersion)` returns a new handle pinned to `nextVersion`.
+ */
+export class BundleHandle {
+  readonly bundleId: string;
+  readonly bundleVersion?: string;
+  private readonly cache: CacheHandle;
+
+  constructor(cache: CacheHandle, bundleId: string, bundleVersion?: string) {
+    this.cache = cache;
+    this.bundleId = validateNonEmptyString("bundleId", bundleId);
+    if (bundleVersion !== undefined) {
+      this.bundleVersion = validateNonEmptyString("bundleVersion", bundleVersion);
+    }
+  }
+
+  get cacheId(): string {
+    return this.cache.cacheId;
+  }
+
+  version(nextVersion: string): BundleHandle {
+    return new BundleHandle(this.cache, this.bundleId, nextVersion);
+  }
+
+  get(question: string, opts?: BundleGetOptions): Promise<GetResponse> {
+    return this.cache.get(
+      {
+        bundleId: this.bundleId,
+        bundleVersion: this.bundleVersion,
+        question,
+        k: opts?.k,
+        threshold: opts?.threshold,
+        consistent: opts?.consistent,
+      },
+      opts,
+    );
+  }
+
+  set(question: string, answer: string, opts?: BundleSetOptions): Promise<SetResponse> {
+    return this.cache.set(
+      {
+        bundleId: this.bundleId,
+        bundleVersion: this.bundleVersion,
+        question,
+        answer,
+        onlyIfNew: opts?.onlyIfNew,
+        ifMatch: opts?.ifMatch,
+        ifRevision: opts?.ifRevision,
+        expireInSeconds: opts?.expireInSeconds,
+        expireAt: opts?.expireAt,
+      },
+      opts,
+    );
+  }
+
+  getOrSet(
+    question: string,
+    produce: () => ProducedAnswer | Promise<ProducedAnswer>,
+    opts?: BundleGetOrSetOptions,
+  ): Promise<GetOrSetOutcome> {
+    return this.cache.getOrSet(
+      {
+        bundleId: this.bundleId,
+        bundleVersion: this.bundleVersion,
+        question,
+        threshold: opts?.threshold,
+        consistent: opts?.consistent,
+        signal: opts?.signal,
+      },
+      produce,
+      opts,
+    );
+  }
+
+  delete(question: string, opts?: CallOptions): Promise<DeleteResponse> {
+    return this.cache.delete(
+      {
+        bundleId: this.bundleId,
+        bundleVersion: this.bundleVersion,
+        question,
+      },
+      opts,
+    );
+  }
+
+  deleteAll(opts?: CallOptions): Promise<DeleteBundleResponse> {
+    return this.cache.deleteBundle(this.bundleId, opts);
+  }
+
+  diff(
+    fromVersion: string,
+    toVersion: string,
+    question: string,
+    opts?: BundleDiffOptions,
+  ): Promise<DiffResponse> {
+    return this.cache.diff(
+      {
+        bundleId: this.bundleId,
+        fromVersion,
+        toVersion,
+        question,
+        threshold: opts?.threshold,
+      },
+      opts,
+    );
+  }
+
+  listEntries(opts?: BundleListEntriesOptions): Promise<ListEntriesResponse> {
+    return this.cache.listEntries(
+      {
+        bundleId: this.bundleId,
+        bundleVersion: this.bundleVersion,
+        match: opts?.match,
+        includeAnswers: opts?.includeAnswers,
+        allVersions: opts?.allVersions,
+        limit: opts?.limit,
+        cursor: opts?.cursor,
+        consistent: opts?.consistent,
+      },
+      opts,
+    );
+  }
+
+  iterEntries(opts?: BundleListEntriesOptions): AsyncGenerator<EntryRecord, void, undefined> {
+    return this.cache.iterEntries(
+      {
+        bundleId: this.bundleId,
+        bundleVersion: this.bundleVersion,
+        match: opts?.match,
+        includeAnswers: opts?.includeAnswers,
+        allVersions: opts?.allVersions,
+        limit: opts?.limit,
+        cursor: opts?.cursor,
+        consistent: opts?.consistent,
+      },
+      opts,
+    );
+  }
+
+  versions(opts?: BundleVersionsOptions): Promise<Page<BundleVersionRecord>> {
+    return this.cache.bundleVersions(
+      {
+        bundleId: this.bundleId,
+        limit: opts?.limit,
+        cursor: opts?.cursor,
+      },
+      opts,
+    );
+  }
+
+  iterVersions(opts?: BundleVersionsOptions): AsyncGenerator<BundleVersionRecord, void, undefined> {
+    return this.cache.iterBundleVersions(
+      {
+        bundleId: this.bundleId,
+        limit: opts?.limit,
+        cursor: opts?.cursor,
+      },
+      opts,
+    );
+  }
+}

@@ -1,0 +1,58 @@
+{
+  "name": "@semcache/sdk",
+  "version": "0.1.0",
+  "description": "Zero-dependency TypeScript SDK for Semcache semantic caching.",
+  "license": "MIT",
+  "author": "Oonga Studio LTD",
+  "homepage": "https://semcache.io",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/semcache-io/semcache-typescript.git"
+  },
+  "bugs": {
+    "url": "https://github.com/semcache-io/semcache-typescript/issues"
+  },
+  "keywords": [
+    "semcache",
+    "semantic-cache",
+    "llm-cache",
+    "rag",
+    "ai",
+    "cache"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./crypto": {
+      "types": "./dist/crypto.d.ts",
+      "import": "./dist/crypto.js"
+    }
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.typecheck.json --noEmit",
+    "test": "vitest run",
+    "test:coverage": "vitest run --coverage",
+    "prepublishOnly": "pnpm run build && pnpm run test"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@vitest/coverage-v8": "^5.1.2",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}

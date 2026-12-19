@@ -1,0 +1,344 @@
+import {
+  DEFAULT_ENDPOINT,
+  SemcacheError,
+  type ErrorKind,
+  type FieldError,
+  type RetryPolicy,
+} from "./types.js";
+
+const STATUS_TO_KIND: Record<number, ErrorKind> = {
+  400: "invalid_input",
+  401: "unauthorized",
+  403: "forbidden",
+  404: "not_found",
+  405: "method_not_allowed",
+  409: "conflict",
+  413: "payload_too_large",
+  421: "wrong_region",
+  429: "rate_limited",
+  502: "unavailable",
+  503: "unavailable",
+  504: "deadline_exceeded",
+};
+
+export interface ResolvedRetryPolicy {
+  maxAttempts: number;
+  initialBackoffMs: number;
+  maxBackoffMs: number;
+}
+
+export function resolveRetryPolicy(policy?: RetryPolicy): ResolvedRetryPolicy {
+  const maxAttempts = policy?.maxAttempts ?? 3;
+  const initialBackoffMs = policy?.initialBackoffMs ?? 100;
+  const maxBackoffMs = policy?.maxBackoffMs ?? 1000;
+  if (!Number.isSafeInteger(maxAttempts) || maxAttempts < 1) {
+    throw new Error("retry.maxAttempts must be a finite integer >= 1");
+  }
+  if (!Number.isFinite(initialBackoffMs) || initialBackoffMs < 0) {
+    throw new Error("retry.initialBackoffMs must be >= 0");
+  }
+  if (!Number.isFinite(maxBackoffMs) || maxBackoffMs < initialBackoffMs) {
+    throw new Error("retry.maxBackoffMs must be >= initialBackoffMs");
+  }
+  return { maxAttempts, initialBackoffMs, maxBackoffMs };
+}
+
+export function validateEndpoint(endpoint: string): string {
+  const trimmed = endpoint.trim().replace(/\/+$/, "");
+  const parsed = new URL(trimmed);
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`invalid endpoint '${endpoint}': expected http:// or https://`);
+  }
+  if (!parsed.hostname) {
+    throw new Error(`invalid endpoint '${endpoint}': missing hostname`);
+  }
+  return trimmed;
+}
+
+export function regionalEndpoint(region: string): string {
+  const trimmed = region.trim();
+  if (
+    trimmed !== region ||
+    trimmed.length < 2 ||
+    trimmed.length > 32 ||
+    !/^[a-z][a-z0-9-]*[a-z0-9]$/.test(trimmed) ||
+    trimmed.includes("--")
+  ) {
+    throw new Error(
+      `invalid region '${region}': expected lowercase region identifier like 'eu-central-1'`,
+    );
+  }
+  return `https://${trimmed}.api.semcache.io`;
+}
+
+export function resolveEndpoint(options: { endpoint?: string; region?: string }): string {
+  const hasEndpoint = options.endpoint !== undefined;
+  const hasRegion = options.region !== undefined;
+  if (hasEndpoint && hasRegion) {
+    throw new Error("specify either 'endpoint' or 'region', not both");
+  }
+  if (options.endpoint !== undefined) {
+    return validateEndpoint(options.endpoint);
+  }
+  if (options.region !== undefined) {
+    return regionalEndpoint(options.region);
+  }
+  return DEFAULT_ENDPOINT;
+}
+
+export function parseRetryAfterMs(raw: string | null, nowMs = Date.now()): number | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (/^\d+$/.test(trimmed)) {
+    return Number(trimmed) * 1000;
+  }
+  const parsed = Date.parse(trimmed);
+  if (Number.isNaN(parsed)) return undefined;
+  return Math.max(0, parsed - nowMs);
+}
+
+export function isRetryable(err: SemcacheError): boolean {
+  return err.isRetryable();
+}
+
+export function isDegradable(err: SemcacheError): boolean {
+  return err.isDegradable();
+}
+
+function computeBackoffMs(
+  attempt: number,
+  policy: ResolvedRetryPolicy,
+  retryAfterMs?: number,
+): number {
+  if (retryAfterMs !== undefined) return Math.max(0, retryAfterMs);
+  const cap = Math.min(policy.maxBackoffMs, policy.initialBackoffMs * 2 ** Math.max(0, attempt - 1));
+  if (cap <= 0) return 0;
+  return Math.random() * cap;
+}
+
+async function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return;
+  if (signal?.aborted) {
+    throw new SemcacheError({
+      kind: "deadline_exceeded",
+      status: 504,
+      detail: "request aborted by caller",
+    });
+  }
+  await new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(
+        new SemcacheError({
+          kind: "deadline_exceeded",
+          status: 504,
+          detail: "request aborted by caller",
+        }),
+      );
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+async function decodeErrorResponse(resp: Response): Promise<SemcacheError> {
+  const status = resp.status;
+  const headerReqId = resp.headers.get("x-request-id") ?? undefined;
+
+  if (resp.type === "opaqueredirect" || (status >= 300 && status < 400)) {
+    return new SemcacheError({
+      kind: "internal",
+      status: status || 302,
+      detail: `unexpected HTTP redirect (status ${status || 302})`,
+      requestId: headerReqId,
+    });
+  }
+
+  let retryAfterMs = parseRetryAfterMs(resp.headers.get("retry-after"));
+  const contentType = resp.headers.get("content-type") ?? "";
+
+  if (contentType.includes("json")) {
+    try {
+      const body = (await resp.json()) as Record<string, unknown>;
+      const kind = (typeof body.kind === "string"
+        ? body.kind
+        : STATUS_TO_KIND[status] ?? "internal") as ErrorKind;
+      const detail =
+        typeof body.detail === "string"
+          ? body.detail
+          : typeof body.title === "string"
+            ? body.title
+            : `HTTP ${status} error`;
+      const fields: FieldError[] = [];
+      if (Array.isArray(body.fields)) {
+        for (const entry of body.fields) {
+          if (entry && typeof entry === "object") {
+            const rec = entry as Record<string, unknown>;
+            if (typeof rec.field === "string" && typeof rec.message === "string") {
+              fields.push({ field: rec.field, message: rec.message });
+            }
+          }
+        }
+      } else if (body.fields && typeof body.fields === "object") {
+        for (const [field, msg] of Object.entries(body.fields as Record<string, unknown>)) {
+          fields.push({ field, message: String(msg) });
+        }
+      }
+      const requestId = typeof body.request_id === "string" ? body.request_id : headerReqId;
+      if (typeof body.retry_after_ms === "number") {
+        retryAfterMs = body.retry_after_ms;
+      }
+      const region = typeof body.region === "string" ? body.region : undefined;
+      const endpoint = typeof body.endpoint === "string" ? body.endpoint : undefined;
+      return new SemcacheError({
+        kind,
+        status,
+        detail,
+        fields,
+        requestId,
+        retryAfterMs,
+        region,
+        endpoint,
+      });
+    } catch {
+      // fall through to generic status error
+    }
+  }
+
+  return new SemcacheError({
+    kind: STATUS_TO_KIND[status] ?? "internal",
+    status,
+    detail: `HTTP ${status} error`,
+    requestId: headerReqId,
+    retryAfterMs,
+  });
+}
+
+export async function requestJson<T>(params: {
+  fetchImpl: typeof globalThis.fetch;
+  baseUrl: string;
+  apiKey?: string;
+  method: "GET" | "POST";
+  path: string;
+  body?: Record<string, unknown>;
+  retryable: boolean;
+  timeoutMs: number;
+  retry: ResolvedRetryPolicy;
+  signal?: AbortSignal;
+}): Promise<T> {
+  const url = `${params.baseUrl}${params.path}`;
+  const deadline = Date.now() + params.timeoutMs;
+  const maxAttempts = params.retryable ? params.retry.maxAttempts : 1;
+  const payload = params.method === "POST" ? JSON.stringify(params.body ?? {}) : undefined;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    if (params.signal?.aborted) {
+      throw new SemcacheError({
+        kind: "deadline_exceeded",
+        status: 504,
+        detail: "request aborted by caller",
+      });
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      throw new SemcacheError({
+        kind: "deadline_exceeded",
+        status: 504,
+        detail: "request deadline exceeded",
+      });
+    }
+
+    const timeoutSignal = AbortSignal.timeout(remaining);
+    const combinedSignal = params.signal
+      ? AbortSignal.any([params.signal, timeoutSignal])
+      : timeoutSignal;
+
+    const headers: Record<string, string> = {
+      accept: "application/json",
+    };
+    if (params.method === "POST") {
+      headers["content-type"] = "application/json";
+    }
+    if (params.apiKey) {
+      headers.authorization = `Bearer ${params.apiKey}`;
+    }
+
+    let err: SemcacheError;
+    try {
+      const init: RequestInit = {
+        method: params.method,
+        headers,
+        redirect: "manual",
+        signal: combinedSignal,
+      };
+      if (payload !== undefined) {
+        init.body = payload;
+      }
+      const resp = await params.fetchImpl(url, init);
+      if (resp.ok) {
+        return (await resp.json()) as T;
+      }
+      err = await decodeErrorResponse(resp);
+    } catch (caught) {
+      if (params.signal?.aborted) {
+        throw new SemcacheError({
+          kind: "deadline_exceeded",
+          status: 504,
+          detail: "request aborted by caller",
+        });
+      }
+      const isTimeout =
+        timeoutSignal.aborted ||
+        (caught instanceof Error && (caught.name === "TimeoutError" || caught.name === "AbortError"));
+      err = new SemcacheError({
+        kind: isTimeout ? "deadline_exceeded" : "unavailable",
+        status: isTimeout ? 504 : 503,
+        detail: caught instanceof Error ? caught.message : String(caught),
+      });
+    }
+
+    if (attempt >= maxAttempts || !err.isRetryable()) {
+      throw err;
+    }
+
+    const waitMs = computeBackoffMs(attempt, params.retry, err.retryAfterMs);
+    const left = deadline - Date.now();
+    if (left <= 0 || waitMs >= left) {
+      throw err;
+    }
+    await sleepWithSignal(waitMs, params.signal);
+  }
+
+  throw new SemcacheError({ kind: "internal", status: 500, detail: "retry loop exhausted" });
+}
+
+export async function getJson<T>(params: {
+  fetchImpl: typeof globalThis.fetch;
+  baseUrl: string;
+  apiKey?: string;
+  path: string;
+  retryable: boolean;
+  timeoutMs: number;
+  retry: ResolvedRetryPolicy;
+  signal?: AbortSignal;
+}): Promise<T> {
+  return requestJson<T>({ ...params, method: "GET" });
+}
+
+export async function postJson<T>(params: {
+  fetchImpl: typeof globalThis.fetch;
+  baseUrl: string;
+  apiKey?: string;
+  path: string;
+  body: Record<string, unknown>;
+  retryable: boolean;
+  timeoutMs: number;
+  retry: ResolvedRetryPolicy;
+  signal?: AbortSignal;
+}): Promise<T> {
+  return requestJson<T>({ ...params, method: "POST" });
+}
