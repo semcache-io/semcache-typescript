@@ -1180,4 +1180,193 @@ describe("@semcache/sdk plumbing", () => {
     expect("thresholdApplied" in getRes).toBe(false);
     expect("threshold" in diffRes).toBe(false);
   });
+
+  it("should follow verified 421 wrong_region redirects when followRegionRedirects is enabled and cache per cacheId", async () => {
+    const urls: string[] = [];
+    const client = new SemcacheClient({
+      endpoint: "https://api.semcache.io",
+      apiKey: "semc_test",
+      followRegionRedirects: true,
+      retry: { maxAttempts: 2, initialBackoffMs: 1, maxBackoffMs: 5 },
+      fetch: async (input) => {
+        const url = String(input);
+        urls.push(url);
+        if (url.startsWith("https://api.semcache.io/")) {
+          return problemResp(
+            {
+              type: "https://semcache.io/problems/wrong_region",
+              title: "Wrong region",
+              status: 421,
+              kind: "wrong_region",
+              detail: "Hosted in eu-central-1",
+              region: "eu-central-1",
+              endpoint: "https://eu-central-1.api.semcache.io/",
+              request_id: "req-421-redirect",
+            },
+            421,
+          );
+        }
+        if (url.endsWith("/set")) {
+          return jsonResp({ cache_id: CID, stored: true, etag: "ee".repeat(32), revision: 1 });
+        }
+        return jsonResp({ cache_id: CID, encrypted: false, candidates: [], reason: "no_entries" });
+      },
+    });
+
+    // First call hits global endpoint -> 421 -> retries once against eu-central-1 and caches it.
+    const getRes = await client.get(CID, { bundleId: "b1", question: "Q?" });
+    expect(getRes.candidates).toEqual([]);
+    // Second call (including conditional set with retryable=false) goes straight to eu-central-1.
+    const setRes = await client.set(CID, {
+      bundleId: "b1",
+      question: "Q?",
+      answer: "A",
+      onlyIfNew: true,
+    });
+    expect(setRes.stored).toBe(true);
+    expect(urls).toEqual([
+      `https://api.semcache.io/v1/caches/${CID}/get`,
+      `https://eu-central-1.api.semcache.io/v1/caches/${CID}/get`,
+      `https://eu-central-1.api.semcache.io/v1/caches/${CID}/set`,
+    ]);
+
+    // Conditional set on a brand-new cacheId also follows a single 421 redirect even with retryable=false.
+    const cid2 = "0195f111-1111-7111-8111-111111111111";
+    const condUrls: string[] = [];
+    const condClient = new SemcacheClient({
+      endpoint: "https://api.staging.semcache.io",
+      apiKey: "semc_test",
+      followRegionRedirects: true,
+      retry: { maxAttempts: 1 },
+      fetch: async (input) => {
+        const url = String(input);
+        condUrls.push(url);
+        if (url.startsWith("https://api.staging.semcache.io/")) {
+          return problemResp(
+            {
+              status: 421,
+              kind: "wrong_region",
+              detail: "Hosted in us-east-1",
+              region: "us-east-1",
+              endpoint: "https://us-east-1.api.staging.semcache.io",
+            },
+            421,
+          );
+        }
+        return jsonResp({ cache_id: cid2, stored: true, etag: "ff".repeat(32), revision: 1 });
+      },
+    });
+    const condRes = await condClient.set(cid2, {
+      bundleId: "b1",
+      question: "Q?",
+      answer: "A",
+      onlyIfNew: true,
+    });
+    expect(condRes.stored).toBe(true);
+    expect(condUrls).toEqual([
+      `https://api.staging.semcache.io/v1/caches/${cid2}/set`,
+      `https://us-east-1.api.staging.semcache.io/v1/caches/${cid2}/set`,
+    ]);
+  });
+
+  it("should reject untrusted 421 redirect targets and stop after a single hop without looping", async () => {
+    const untrustedTargets = [
+      "https://evil.example.com",
+      "https://api.semcache.io.evil.com",
+      "http://eu-central-1.api.semcache.io",
+      "https://user:pass@eu-central-1.api.semcache.io",
+      "https://eu-central-1.api.semcache.io:8443",
+      "https://eu-central-1.api.semcache.io/extra",
+      "https://eu-central-1.api.staging.semcache.io",
+    ];
+    for (const badTarget of untrustedTargets) {
+      let calls = 0;
+      const client = new SemcacheClient({
+        endpoint: "https://api.semcache.io",
+        apiKey: "semc_test",
+        followRegionRedirects: true,
+        fetch: async () => {
+          calls++;
+          return problemResp(
+            {
+              status: 421,
+              kind: "wrong_region",
+              detail: "Bad redirect",
+              endpoint: badTarget,
+            },
+            421,
+          );
+        },
+      });
+      await expect(client.get(CID, { bundleId: "b1", question: "Q?" })).rejects.toMatchObject({
+        kind: "wrong_region",
+        status: 421,
+      });
+      expect(calls, `expected 1 call for untrusted target ${badTarget}`).toBe(1);
+    }
+
+    // Loop guard: if the redirected region ALSO returns 421, fail immediately and evict stale cache entry.
+    const loopUrls: string[] = [];
+    const loopClient = new SemcacheClient({
+      endpoint: "https://api.semcache.io",
+      apiKey: "semc_test",
+      followRegionRedirects: true,
+      fetch: async (input) => {
+        const url = String(input);
+        loopUrls.push(url);
+        const nextEndpoint = url.startsWith("https://eu-central-1.")
+          ? "https://us-east-1.api.semcache.io"
+          : "https://eu-central-1.api.semcache.io";
+        return problemResp(
+          {
+            status: 421,
+            kind: "wrong_region",
+            detail: "Still wrong region",
+            endpoint: nextEndpoint,
+          },
+          421,
+        );
+      },
+    });
+    await expect(loopClient.get(CID, { bundleId: "b1", question: "Q?" })).rejects.toMatchObject({
+      kind: "wrong_region",
+      status: 421,
+    });
+    expect(loopUrls).toEqual([
+      `https://api.semcache.io/v1/caches/${CID}/get`,
+      `https://eu-central-1.api.semcache.io/v1/caches/${CID}/get`,
+    ]);
+  });
+
+  it("should normalize JSON null optional wire fields to undefined and resolve globalThis.fetch dynamically", async () => {
+    const originalFetch = globalThis.fetch;
+    const client = new SemcacheClient({
+      endpoint: "https://api.semcache.io",
+      apiKey: "semc_test",
+    });
+    try {
+      globalThis.fetch = (async () =>
+        jsonResp({
+          cache_id: CID,
+          encrypted: false,
+          reason: null,
+          candidates: [
+            {
+              question: "Q?",
+              answer: "A",
+              etag: "ee".repeat(32),
+              revision: 2,
+              probability: 1.0,
+              matched_by: "exact_text",
+            },
+          ],
+        })) as unknown as typeof fetch;
+
+      const res = await client.get(CID, { bundleId: "b1", question: "Q?" });
+      expect(res.reason).toBeUndefined();
+      expect(res.candidates[0]?.revision).toBe(2);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
 });

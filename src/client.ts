@@ -80,14 +80,14 @@ interface WireGetResponse {
   cache_id: string;
   encrypted: boolean;
   candidates: WireCandidate[];
-  reason?: NoCandidatesReason;
+  reason?: NoCandidatesReason | null;
 }
 
 interface WireSetResponse {
   cache_id: string;
   stored: boolean;
-  etag?: string;
-  revision?: number;
+  etag?: string | null;
+  revision?: number | null;
 }
 
 interface WireDeleteResponse {
@@ -97,20 +97,20 @@ interface WireDeleteResponse {
 
 interface WireVersionRecord {
   bundle_version: string;
-  previous_version?: string;
+  previous_version?: string | null;
   first_seen_at: string;
 }
 
 interface WireVersionsPage {
   items: WireVersionRecord[];
-  next_cursor?: string;
+  next_cursor?: string | null;
 }
 
 interface WireDiffSide {
   bundle_version: string;
-  candidate?: WireCandidate;
-  answer_digest?: string;
-  reason?: NoCandidatesReason;
+  candidate?: WireCandidate | null;
+  answer_digest?: string | null;
+  reason?: NoCandidatesReason | null;
 }
 
 interface WireDiffResponse {
@@ -119,7 +119,7 @@ interface WireDiffResponse {
   question: string;
   from: WireDiffSide;
   to: WireDiffSide;
-  answer_changed?: boolean;
+  answer_changed?: boolean | null;
 }
 
 interface WireEntryRecord {
@@ -127,20 +127,20 @@ interface WireEntryRecord {
   bundle_id: string;
   bundle_version: string;
   question: string;
-  answer?: string;
+  answer?: string | null;
   answer_bytes: number;
   etag: string;
-  revision?: number;
+  revision?: number | null;
   created_at: string;
   updated_at: string;
-  expires_at?: string;
+  expires_at?: string | null;
 }
 
 interface WireListEntriesResponse {
   cache_id: string;
   encrypted: boolean;
   items: WireEntryRecord[];
-  next_cursor?: string;
+  next_cursor?: string | null;
 }
 
 interface WireBundleSummaryRecord {
@@ -152,7 +152,7 @@ interface WireBundleSummaryRecord {
 
 interface WireBundlesPage {
   items: WireBundleSummaryRecord[];
-  next_cursor?: string;
+  next_cursor?: string | null;
 }
 
 async function decryptAnswerB64(
@@ -207,6 +207,8 @@ function cachePath(cacheId: string, suffix: string): string {
   return `/v1/caches/${encodeURIComponent(cacheId)}/${suffix}`;
 }
 
+const MAX_REGION_CACHE_ENTRIES = 1024;
+
 export class SemcacheClient implements PlumbingClient {
   private readonly baseUrl: string;
   private readonly apiKey?: string;
@@ -214,6 +216,8 @@ export class SemcacheClient implements PlumbingClient {
   private readonly callTimeoutMs: number;
   private readonly getTimeoutMs: number;
   private readonly retry: ResolvedRetryPolicy;
+  private readonly followRegionRedirects: boolean;
+  private readonly regionEndpoints = new Map<string, string>();
   private readonly fetchImpl: typeof globalThis.fetch;
 
   constructor(options: ClientOptions = {}) {
@@ -229,7 +233,53 @@ export class SemcacheClient implements PlumbingClient {
       throw new Error("getTimeoutMs must be a finite number > 0");
     }
     this.retry = resolveRetryPolicy(options.retry);
-    this.fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
+    this.followRegionRedirects = options.followRegionRedirects ?? false;
+    this.fetchImpl = options.fetch ?? ((input, init) => globalThis.fetch(input, init));
+  }
+
+  private rememberRegionEndpoint(cacheId: string, endpoint: string): void {
+    if (this.regionEndpoints.has(cacheId)) {
+      this.regionEndpoints.delete(cacheId);
+    } else if (this.regionEndpoints.size >= MAX_REGION_CACHE_ENTRIES) {
+      const oldest = this.regionEndpoints.keys().next().value;
+      if (oldest !== undefined) {
+        this.regionEndpoints.delete(oldest);
+      }
+    }
+    this.regionEndpoints.set(cacheId, endpoint);
+  }
+
+  private postCacheJson<T>(
+    cacheId: string,
+    suffix: string,
+    body: Record<string, unknown>,
+    opts: { retryable: boolean; timeoutMs: number; signal?: AbortSignal },
+  ): Promise<T> {
+    const path = cachePath(cacheId, suffix);
+    const baseUrl = this.followRegionRedirects
+      ? (this.regionEndpoints.get(cacheId) ?? this.baseUrl)
+      : this.baseUrl;
+    return postJson<T>({
+      fetchImpl: this.fetchImpl,
+      baseUrl,
+      configuredBaseUrl: this.baseUrl,
+      apiKey: this.apiKey,
+      path,
+      body,
+      retryable: opts.retryable,
+      timeoutMs: opts.timeoutMs,
+      retry: this.retry,
+      signal: opts.signal,
+      followRegionRedirects: this.followRegionRedirects,
+      onRegionRedirect: this.followRegionRedirects
+        ? (resolved) => this.rememberRegionEndpoint(cacheId, resolved)
+        : undefined,
+      onRegionRedirectRejected: this.followRegionRedirects
+        ? () => {
+            this.regionEndpoints.delete(cacheId);
+          }
+        : undefined,
+    });
   }
 
   get defaultGetTimeoutMs(): number {
@@ -275,15 +325,9 @@ export class SemcacheClient implements PlumbingClient {
     if (req.k !== undefined) body.k = req.k;
     if (req.consistent) body.consistent = true;
 
-    const wire = await postJson<WireGetResponse>({
-      fetchImpl: this.fetchImpl,
-      baseUrl: this.baseUrl,
-      apiKey: this.apiKey,
-      path: cachePath(cacheId, "get"),
-      body,
+    const wire = await this.postCacheJson<WireGetResponse>(cacheId, "get", body, {
       retryable: true,
       timeoutMs: opts?.timeoutMs ?? this.callTimeoutMs,
-      retry: this.retry,
       signal: opts?.signal,
     });
 
@@ -306,7 +350,7 @@ export class SemcacheClient implements PlumbingClient {
       cacheId: wire.cache_id,
       encrypted: wire.encrypted,
       candidates,
-      reason: wire.reason,
+      reason: wire.reason ?? undefined,
     };
   }
 
@@ -350,23 +394,17 @@ export class SemcacheClient implements PlumbingClient {
 
     const isConditional =
       req.onlyIfNew === true || req.ifMatch !== undefined || req.ifRevision !== undefined;
-    const wire = await postJson<WireSetResponse>({
-      fetchImpl: this.fetchImpl,
-      baseUrl: this.baseUrl,
-      apiKey: this.apiKey,
-      path: cachePath(cacheId, "set"),
-      body,
+    const wire = await this.postCacheJson<WireSetResponse>(cacheId, "set", body, {
       retryable: !isConditional,
       timeoutMs: opts?.timeoutMs ?? this.callTimeoutMs,
-      retry: this.retry,
       signal: opts?.signal,
     });
 
     return {
       cacheId: wire.cache_id,
       stored: wire.stored,
-      etag: wire.etag,
-      revision: wire.revision,
+      etag: wire.etag ?? undefined,
+      revision: wire.revision ?? undefined,
     };
   }
 
@@ -376,15 +414,9 @@ export class SemcacheClient implements PlumbingClient {
       question: req.question,
     };
     if (req.bundleVersion !== undefined) body.bundle_version = req.bundleVersion;
-    const wire = await postJson<WireDeleteResponse>({
-      fetchImpl: this.fetchImpl,
-      baseUrl: this.baseUrl,
-      apiKey: this.apiKey,
-      path: cachePath(cacheId, "delete"),
-      body,
+    const wire = await this.postCacheJson<WireDeleteResponse>(cacheId, "delete", body, {
       retryable: true,
       timeoutMs: opts?.timeoutMs ?? this.callTimeoutMs,
-      retry: this.retry,
       signal: opts?.signal,
     });
     return { cacheId: wire.cache_id, deleted: wire.deleted };
@@ -395,17 +427,16 @@ export class SemcacheClient implements PlumbingClient {
     bundleId: string,
     opts?: CallOptions,
   ): Promise<DeleteBundleResponse> {
-    const wire = await postJson<WireDeleteResponse>({
-      fetchImpl: this.fetchImpl,
-      baseUrl: this.baseUrl,
-      apiKey: this.apiKey,
-      path: cachePath(cacheId, "delete-bundle"),
-      body: { bundle_id: bundleId },
-      retryable: true,
-      timeoutMs: opts?.timeoutMs ?? this.callTimeoutMs,
-      retry: this.retry,
-      signal: opts?.signal,
-    });
+    const wire = await this.postCacheJson<WireDeleteResponse>(
+      cacheId,
+      "delete-bundle",
+      { bundle_id: bundleId },
+      {
+        retryable: true,
+        timeoutMs: opts?.timeoutMs ?? this.callTimeoutMs,
+        signal: opts?.signal,
+      },
+    );
     return { cacheId: wire.cache_id, deleted: wire.deleted };
   }
 
@@ -426,25 +457,19 @@ export class SemcacheClient implements PlumbingClient {
     if (req.limit !== undefined) body.limit = req.limit;
     if (req.cursor !== undefined) body.cursor = req.cursor;
 
-    const wire = await postJson<WireVersionsPage>({
-      fetchImpl: this.fetchImpl,
-      baseUrl: this.baseUrl,
-      apiKey: this.apiKey,
-      path: cachePath(cacheId, "versions"),
-      body,
+    const wire = await this.postCacheJson<WireVersionsPage>(cacheId, "versions", body, {
       retryable: true,
       timeoutMs: opts?.timeoutMs ?? this.callTimeoutMs,
-      retry: this.retry,
       signal: opts?.signal,
     });
 
     return {
       items: wire.items.map((item) => ({
         bundleVersion: item.bundle_version,
-        previousVersion: item.previous_version,
+        previousVersion: item.previous_version ?? undefined,
         firstSeenAt: item.first_seen_at,
       })),
-      nextCursor: wire.next_cursor,
+      nextCursor: wire.next_cursor ?? undefined,
     };
   }
 
@@ -476,22 +501,16 @@ export class SemcacheClient implements PlumbingClient {
     if (req.cursor !== undefined) body.cursor = req.cursor;
     if (req.consistent) body.consistent = true;
 
-    const wire = await postJson<WireListEntriesResponse>({
-      fetchImpl: this.fetchImpl,
-      baseUrl: this.baseUrl,
-      apiKey: this.apiKey,
-      path: cachePath(cacheId, "entries"),
-      body,
+    const wire = await this.postCacheJson<WireListEntriesResponse>(cacheId, "entries", body, {
       retryable: true,
       timeoutMs: opts?.timeoutMs ?? this.callTimeoutMs,
-      retry: this.retry,
       signal: opts?.signal,
     });
 
     const activeKeyring = opts?.keyring ?? this.keyring;
     const items: EntryRecord[] = [];
     for (const raw of wire.items) {
-      let answer = raw.answer;
+      let answer = raw.answer ?? undefined;
       if (wire.encrypted && activeKeyring && answer !== undefined) {
         answer = await decryptAnswerB64(
           answer,
@@ -513,7 +532,7 @@ export class SemcacheClient implements PlumbingClient {
         revision: raw.revision ?? 1,
         createdAt: raw.created_at,
         updatedAt: raw.updated_at,
-        expiresAt: raw.expires_at,
+        expiresAt: raw.expires_at ?? undefined,
       });
     }
 
@@ -521,7 +540,7 @@ export class SemcacheClient implements PlumbingClient {
       cacheId: wire.cache_id,
       encrypted: wire.encrypted,
       items,
-      nextCursor: wire.next_cursor,
+      nextCursor: wire.next_cursor ?? undefined,
     };
   }
 
@@ -549,15 +568,9 @@ export class SemcacheClient implements PlumbingClient {
     if (req.cursor !== undefined) body.cursor = req.cursor;
     if (req.consistent) body.consistent = true;
 
-    const wire = await postJson<WireBundlesPage>({
-      fetchImpl: this.fetchImpl,
-      baseUrl: this.baseUrl,
-      apiKey: this.apiKey,
-      path: cachePath(cacheId, "bundles"),
-      body,
+    const wire = await this.postCacheJson<WireBundlesPage>(cacheId, "bundles", body, {
       retryable: true,
       timeoutMs: opts?.timeoutMs ?? this.callTimeoutMs,
-      retry: this.retry,
       signal: opts?.signal,
     });
 
@@ -568,7 +581,7 @@ export class SemcacheClient implements PlumbingClient {
         versionCount: item.version_count,
         entryCount: item.entry_count,
       })),
-      nextCursor: wire.next_cursor,
+      nextCursor: wire.next_cursor ?? undefined,
     };
   }
 
@@ -593,15 +606,9 @@ export class SemcacheClient implements PlumbingClient {
       question: req.question,
     };
 
-    const wire = await postJson<WireDiffResponse>({
-      fetchImpl: this.fetchImpl,
-      baseUrl: this.baseUrl,
-      apiKey: this.apiKey,
-      path: cachePath(cacheId, "diff"),
-      body,
+    const wire = await this.postCacheJson<WireDiffResponse>(cacheId, "diff", body, {
       retryable: true,
       timeoutMs: opts?.timeoutMs ?? this.callTimeoutMs,
-      retry: this.retry,
       signal: opts?.signal,
     });
 
@@ -618,14 +625,14 @@ export class SemcacheClient implements PlumbingClient {
             ver,
           )
         : undefined,
-      answerDigest: side.answer_digest,
-      reason: side.reason,
+      answerDigest: side.answer_digest ?? undefined,
+      reason: side.reason ?? undefined,
     });
 
     const from = await mapSide(wire.from, req.fromVersion);
     const to = await mapSide(wire.to, req.toVersion);
 
-    let answerChanged = wire.answer_changed;
+    let answerChanged = wire.answer_changed ?? undefined;
     if (wire.encrypted && activeKeyring) {
       answerChanged =
         from.candidate && to.candidate

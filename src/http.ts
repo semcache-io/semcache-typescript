@@ -55,15 +55,74 @@ export function validateEndpoint(endpoint: string): string {
   return trimmed;
 }
 
+const REGION_SLUG_RE = /^[a-z][a-z0-9-]*[a-z0-9]$/;
+const TRUSTED_REGION_APEXES = ["api.semcache.io", "api.staging.semcache.io"] as const;
+
+function isValidRegionSlug(slug: string): boolean {
+  return slug.length >= 2 && slug.length <= 32 && REGION_SLUG_RE.test(slug) && !slug.includes("--");
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return lower === "localhost" || lower === "127.0.0.1" || lower === "::1" || lower === "[::1]";
+}
+
+function trustedRegionApex(hostname: string): string | null {
+  const lower = hostname.toLowerCase();
+  for (const apex of TRUSTED_REGION_APEXES) {
+    if (lower === apex) return apex;
+    const suffix = `.${apex}`;
+    if (lower.endsWith(suffix)) {
+      const prefix = lower.slice(0, -suffix.length);
+      if (isValidRegionSlug(prefix)) return apex;
+    }
+  }
+  return null;
+}
+
+/**
+ * Validates an HTTP `421` (`wrong_region`) target endpoint before forwarding bearer credentials.
+ * Returns the normalized origin (`https://<region>.api.semcache.io` or matching staging/loopback host),
+ * or `null` when the target is untrusted, downgrades scheme, or carries unexpected path/query/userinfo.
+ */
+export function resolveTrustedRedirectEndpoint(
+  candidate: string,
+  configuredBaseUrl: string,
+): string | null {
+  let target: URL;
+  let configured: URL;
+  try {
+    target = new URL(candidate.trim());
+    configured = new URL(configuredBaseUrl.trim());
+  } catch {
+    return null;
+  }
+  if (target.username || target.password || target.search || target.hash) {
+    return null;
+  }
+  if (target.pathname !== "" && target.pathname !== "/") {
+    return null;
+  }
+  if (isLoopbackHost(configured.hostname)) {
+    if (target.protocol !== configured.protocol || !isLoopbackHost(target.hostname)) {
+      return null;
+    }
+    return target.origin;
+  }
+  if (target.protocol !== "https:" || target.port !== "") {
+    return null;
+  }
+  const configuredApex = trustedRegionApex(configured.hostname);
+  const targetApex = trustedRegionApex(target.hostname);
+  if (!configuredApex || configuredApex !== targetApex) {
+    return null;
+  }
+  return target.origin;
+}
+
 export function regionalEndpoint(region: string): string {
   const trimmed = region.trim();
-  if (
-    trimmed !== region ||
-    trimmed.length < 2 ||
-    trimmed.length > 32 ||
-    !/^[a-z][a-z0-9-]*[a-z0-9]$/.test(trimmed) ||
-    trimmed.includes("--")
-  ) {
+  if (trimmed !== region || !isValidRegionSlug(trimmed)) {
     throw new Error(
       `invalid region '${region}': expected lowercase region identifier like 'eu-central-1'`,
     );
@@ -221,6 +280,7 @@ async function decodeErrorResponse(resp: Response): Promise<SemcacheError> {
 export async function requestJson<T>(params: {
   fetchImpl: typeof globalThis.fetch;
   baseUrl: string;
+  configuredBaseUrl?: string;
   apiKey?: string;
   method: "GET" | "POST";
   path: string;
@@ -229,13 +289,19 @@ export async function requestJson<T>(params: {
   timeoutMs: number;
   retry: ResolvedRetryPolicy;
   signal?: AbortSignal;
+  followRegionRedirects?: boolean;
+  onRegionRedirect?: (resolvedBaseUrl: string) => void;
+  onRegionRedirectRejected?: () => void;
 }): Promise<T> {
-  const url = `${params.baseUrl}${params.path}`;
+  const configuredBaseUrl = params.configuredBaseUrl ?? params.baseUrl;
+  let activeBaseUrl = params.baseUrl;
+  let followedRegionRedirect = false;
   const deadline = Date.now() + params.timeoutMs;
   const maxAttempts = params.retryable ? params.retry.maxAttempts : 1;
   const payload = params.method === "POST" ? JSON.stringify(params.body ?? {}) : undefined;
 
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+  let attempt = 1;
+  while (attempt <= maxAttempts) {
     if (params.signal?.aborted) {
       throw new SemcacheError({
         kind: "deadline_exceeded",
@@ -278,7 +344,7 @@ export async function requestJson<T>(params: {
       if (payload !== undefined) {
         init.body = payload;
       }
-      const resp = await params.fetchImpl(url, init);
+      const resp = await params.fetchImpl(`${activeBaseUrl}${params.path}`, init);
       if (resp.ok) {
         return (await resp.json()) as T;
       }
@@ -301,6 +367,20 @@ export async function requestJson<T>(params: {
       });
     }
 
+    if (err.kind === "wrong_region" && params.followRegionRedirects) {
+      if (!followedRegionRedirect && err.endpoint) {
+        const trusted = resolveTrustedRedirectEndpoint(err.endpoint, configuredBaseUrl);
+        if (trusted && trusted !== activeBaseUrl) {
+          followedRegionRedirect = true;
+          activeBaseUrl = trusted;
+          params.onRegionRedirect?.(trusted);
+          continue;
+        }
+      }
+      params.onRegionRedirectRejected?.();
+      throw err;
+    }
+
     if (attempt >= maxAttempts || !err.isRetryable()) {
       throw err;
     }
@@ -311,6 +391,7 @@ export async function requestJson<T>(params: {
       throw err;
     }
     await sleepWithSignal(waitMs, params.signal);
+    attempt++;
   }
 
   throw new SemcacheError({ kind: "internal", status: 500, detail: "retry loop exhausted" });
@@ -319,6 +400,7 @@ export async function requestJson<T>(params: {
 export async function getJson<T>(params: {
   fetchImpl: typeof globalThis.fetch;
   baseUrl: string;
+  configuredBaseUrl?: string;
   apiKey?: string;
   path: string;
   retryable: boolean;
@@ -332,6 +414,7 @@ export async function getJson<T>(params: {
 export async function postJson<T>(params: {
   fetchImpl: typeof globalThis.fetch;
   baseUrl: string;
+  configuredBaseUrl?: string;
   apiKey?: string;
   path: string;
   body: Record<string, unknown>;
@@ -339,6 +422,9 @@ export async function postJson<T>(params: {
   timeoutMs: number;
   retry: ResolvedRetryPolicy;
   signal?: AbortSignal;
+  followRegionRedirects?: boolean;
+  onRegionRedirect?: (resolvedBaseUrl: string) => void;
+  onRegionRedirectRejected?: () => void;
 }): Promise<T> {
   return requestJson<T>({ ...params, method: "POST" });
 }

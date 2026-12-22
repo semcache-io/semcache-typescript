@@ -56,6 +56,12 @@ export interface ClientOptions {
   /** Fast lookup timeout for `getOrSet` (default 1_500). */
   getTimeoutMs?: number;
   retry?: RetryPolicy;
+  /**
+   * Automatically follow HTTP `421` (`wrong_region`) responses to verified regional Semcache endpoints
+   * (at most once per call) and cache the resolved endpoint per `cacheId` on this client instance.
+   * Defaults to `false` so misrouted single-region clients fail loudly unless opted in.
+   */
+  followRegionRedirects?: boolean;
   /** Optional `fetch` override for testing or custom transports. */
   fetch?: typeof globalThis.fetch;
 }

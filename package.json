@@ -1,6 +1,6 @@
 {
   "name": "@semcache/sdk",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Zero-dependency TypeScript SDK for Semcache semantic caching.",
   "license": "MIT",
   "author": "Oonga Studio LTD",

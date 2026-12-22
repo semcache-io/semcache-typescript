@@ -168,7 +168,16 @@ const euClient = new SemcacheClient({
 });
 ```
 
-If a cache lives in a different region, Semcache returns HTTP `421` (`error.kind === "wrong_region"`) with `error.region` and `error.endpoint`. This error is neither retried nor silently degraded so misrouted clients fail loudly.
+If a cache lives in a different region, Semcache returns HTTP `421` (`error.kind === "wrong_region"`) with `error.region` and `error.endpoint`. By default this error is neither retried nor silently degraded so misrouted clients fail loudly.
+
+For multi-region apps connecting through the global endpoint (`https://api.semcache.io`), opt in to `followRegionRedirects: true` to automatically follow verified regional `421` redirects (at most once per call) and cache the resolved endpoint per `cacheId` on the client instance:
+
+```ts
+const multiRegionClient = new SemcacheClient({
+  apiKey: process.env.SEMCACHE_API_KEY,
+  followRegionRedirects: true,
+});
+```
 
 ## Graceful Degradation & Error Handling
 

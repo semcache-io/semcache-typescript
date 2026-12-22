@@ -12,7 +12,7 @@ export {
   type AnswerBinding,
   type EnvelopeBinding,
 } from "./crypto.js";
-export { parseRetryAfterMs, regionalEndpoint } from "./http.js";
+export { parseRetryAfterMs, regionalEndpoint, validateEndpoint } from "./http.js";
 export { BundleHandle, CacheHandle } from "./porcelain.js";
 export {
   DEFAULT_BUNDLE_VERSION,
