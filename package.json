@@ -1,6 +1,6 @@
 {
   "name": "@semcache/sdk",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Zero-dependency TypeScript SDK for Semcache semantic caching.",
   "license": "MIT",
   "author": "Oonga Studio LTD",
@@ -18,6 +18,8 @@
     "llm-cache",
     "rag",
     "ai",
+    "ai-sdk",
+    "vercel-ai",
     "cache"
   ],
   "engines": {
@@ -37,6 +39,10 @@
     "./crypto": {
       "types": "./dist/crypto.d.ts",
       "import": "./dist/crypto.js"
+    },
+    "./ai-sdk": {
+      "types": "./dist/ai-sdk.d.ts",
+      "import": "./dist/ai-sdk.js"
     }
   },
   "publishConfig": {
@@ -50,8 +56,10 @@
     "prepublishOnly": "pnpm run build && pnpm run test"
   },
   "devDependencies": {
+    "@ai-sdk/provider": "^4.0.43",
     "@types/node": "^22.15.0",
     "@vitest/coverage-v8": "^5.1.2",
+    "ai": "^7.1.18",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"
   }

@@ -6,8 +6,9 @@
 
 Official zero-dependency TypeScript SDK for [Semcache](https://semcache.io) — semantic and exact caching for LLM, RAG, and AI agent responses.
 
-- **Zero runtime dependencies** — built on standard Web `fetch`, `AbortSignal`, and WebCrypto (`crypto.subtle`). Works in Node.js (>= 22) and modern browsers.
-- **Ergonomic Porcelain handles** — bind your `cacheId`, `bundleId`, `bundleVersion`, default TTL, and encryption keyring once with `client.cache(...).bundle(...)`.
+- **Zero runtime dependencies** — built on standard Web `fetch`, `AbortSignal`, `ReadableStream`, and WebCrypto (`crypto.subtle`). Works in Node.js (>= 22), edge runtimes, and modern browsers.
+- **Ergonomic Porcelain handles** — bind your `cacheId`, `bundleId`, `bundleVersion`, default TTL, `mode` (`"active"` or `"observe"`), and encryption keyring once with `client.cache(...).bundle(...)`.
+- **Vercel AI SDK middleware (`@semcache/sdk/ai-sdk`)** — zero-dependency `wrapLanguageModel` middleware supporting AI SDK v7 (`v4`) and v6 (`v3`), streaming, structured JSON outputs, and shadow mode.
 - **Full Plumbing API** — direct typed access to all 9 Semcache HTTP endpoints with automatic retries, bounded timeouts, and client-side validation.
 - **Client-side AES-256-GCM encryption** — encrypt answers locally before they leave your application with seamless key rotation.
 
@@ -63,6 +64,76 @@ const result = await handbook.getOrSet(
 
 console.log(result.answer, { hit: result.hit, degraded: result.degraded });
 ```
+
+## Observe-Only (Shadow Mode) Rollout
+
+Verify hit rate and answer quality on real traffic before serving a single cached answer to users. In `"observe"` mode, your model is always called and its live answer is always returned; Semcache runs lookups in parallel, seeds misses, and reports both `cachedAnswer` and `liveAnswer` to `onObserve`:
+
+```ts
+const cache = client.cache(process.env.SEMCACHE_CACHE_ID!, {
+  defaultExpireInSeconds: 86_400,
+  mode: process.env.SEMCACHE_MODE === "active" ? "active" : "observe",
+  onObserve: (ev) => {
+    console.log({
+      shadowHit: ev.hit,
+      matchedBy: ev.matchedBy,
+      lookupLatencyMs: ev.lookupLatencyMs,
+      stored: ev.stored,
+    });
+  },
+  // Optional: pass Next.js `after` or Cloudflare `ctx.waitUntil` for zero added latency:
+  // waitUntil: (promise) => after(() => promise),
+});
+```
+
+Flip `SEMCACHE_MODE=active` when you are ready to serve hits directly in under 100 ms and skip repeat LLM calls.
+
+## Vercel AI SDK Middleware (`@semcache/sdk/ai-sdk`)
+
+Wrap any Vercel AI SDK language model with `semcacheMiddleware` (zero runtime dependencies; supports AI SDK v7 `specificationVersion: "v4"` by default and AI SDK v6 via `specificationVersion: "v3"`):
+
+```ts
+import { generateText, streamText, wrapLanguageModel } from "ai";
+import { openai } from "@ai-sdk/openai";
+import { SemcacheClient } from "@semcache/sdk";
+import { semcacheMiddleware } from "@semcache/sdk/ai-sdk";
+
+const client = new SemcacheClient({ apiKey: process.env.SEMCACHE_API_KEY });
+const cache = client.cache(process.env.SEMCACHE_CACHE_ID!, {
+  defaultExpireInSeconds: 86_400,
+});
+
+const model = wrapLanguageModel({
+  model: openai("gpt-4o"),
+  middleware: semcacheMiddleware({
+    cache,
+    // mode: "observe", // start in shadow mode, then switch to "active" (default)
+    onHit: (ev) => console.log("Semcache hit", ev.bundleId, ev.matchedBy, ev.lookupLatencyMs),
+  }),
+});
+
+const { text, providerMetadata } = await generateText({
+  model,
+  prompt: "What is the termination notice period?",
+  providerOptions: {
+    semcache: {
+      bundleId: "contracts/acme",
+      bundleVersion: "v2026.1",
+      // Optional: explicit question when the prompt includes RAG document chunks:
+      // question: "What is the termination notice period?",
+      // cacheable: true,
+    },
+  },
+});
+
+console.log(text, { cached: providerMetadata?.semcache?.hit === true });
+```
+
+`semcacheMiddleware` automatically:
+- Streams misses through in real time and replays cached `streamText` hits via native `ReadableStream`.
+- Isolates structured JSON outputs (`responseFormat.type === "json"`) from plain text on the same bundle version.
+- Skips caching tool calls, non-`stop` finish reasons, multimodal prompts without explicit `question`, and cancelled streams.
+- Fails open on transient lookup errors (`5xx`, `429`, timeouts) and never breaks live responses in `"observe"` mode.
 
 ## TTL & Caching Control
 

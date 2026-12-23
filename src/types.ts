@@ -72,11 +72,53 @@ export interface CallOptions {
   keyring?: Keyring;
 }
 
+export type CacheMode = "active" | "observe";
+
+export type WaitUntilFn = (promise: Promise<unknown>) => void;
+
+export interface ObserveEvent {
+  cacheId: string;
+  bundleId: string;
+  bundleVersion: string;
+  question: string;
+  /** Whether Semcache had a cached match that would have been served in `"active"` mode. */
+  hit: boolean;
+  /** Live answer returned by the model/producer (always served to the user in `"observe"` mode). */
+  liveAnswer: string;
+  /** Cached answer Semcache would have served if `"active"` (present when `hit` is `true`). */
+  cachedAnswer?: string;
+  matchedQuestion?: string;
+  matchedBy?: MatchedBy;
+  probability?: number;
+  etag?: string;
+  revision?: number;
+  /** Whether the live answer was stored in Semcache after a shadow miss. */
+  stored: boolean;
+  /** True when the shadow lookup failed with an error instead of returning a hit or miss. */
+  degraded: boolean;
+  /** Shadow lookup duration in milliseconds. */
+  lookupLatencyMs?: number;
+  degradeError?: SemcacheError;
+  storeError?: SemcacheError;
+}
+
+export type OnObserveCallback = (event: ObserveEvent) => void | Promise<void>;
+
 export interface CacheOptions {
   /** Optional keyring override for this cache handle. */
   keyring?: Keyring;
   /** Default relative TTL in seconds applied by `set` and `getOrSet` when no explicit TTL is provided. */
   defaultExpireInSeconds?: number;
+  /**
+   * Execution mode for `getOrSet` and middleware wrappers:
+   * - `"active"` (default): serve cache hits directly and skip calling the model.
+   * - `"observe"`: always call the model and serve the live answer while shadowing lookups/writes.
+   */
+  mode?: CacheMode;
+  /** Optional callback invoked with shadow comparison details whenever `mode` is `"observe"`. */
+  onObserve?: OnObserveCallback;
+  /** Optional lifecycle hook (e.g. Next.js `after` or Cloudflare `ctx.waitUntil`) for background shadow work. */
+  waitUntil?: WaitUntilFn;
 }
 
 export interface RegionInfo {
@@ -272,6 +314,15 @@ export interface GetOrSetRequest {
   signal?: AbortSignal;
 }
 
+export interface GetOrSetOptions extends CallOptions {
+  /** Override handle mode for this call (`"active"` or `"observe"`). */
+  mode?: CacheMode;
+  /** Optional callback invoked with shadow comparison details when `mode` is `"observe"`. */
+  onObserve?: OnObserveCallback;
+  /** Optional lifecycle hook (e.g. Next.js `after` or Cloudflare `ctx.waitUntil`) for background shadow work. */
+  waitUntil?: WaitUntilFn;
+}
+
 export type GetOrSetOutcome =
   | {
       hit: true;
@@ -294,6 +345,8 @@ export type GetOrSetOutcome =
       degradeError?: SemcacheError;
       /** Present when storing the produced answer failed with a `SemcacheError`. */
       storeError?: SemcacheError;
+      /** Present when executed in `"observe"` mode (unless deferred via `waitUntil`). */
+      observed?: ObserveEvent;
     };
 
 export interface BundleGetOptions extends CallOptions {
@@ -309,7 +362,7 @@ export interface BundleSetOptions extends CallOptions {
   expireAt?: Date | string;
 }
 
-export interface BundleGetOrSetOptions extends CallOptions {
+export interface BundleGetOrSetOptions extends GetOrSetOptions {
   consistent?: boolean;
 }
 

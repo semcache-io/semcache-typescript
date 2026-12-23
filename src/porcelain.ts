@@ -1,5 +1,6 @@
 import type { Keyring } from "./crypto.js";
 import {
+  DEFAULT_BUNDLE_VERSION,
   SemcacheError,
   type BundleDiffOptions,
   type BundleGetOptions,
@@ -9,8 +10,10 @@ import {
   type BundleSummaryRecord,
   type BundleVersionRecord,
   type BundleVersionsOptions,
+  type CacheMode,
   type CacheOptions,
   type CallOptions,
+  type Candidate,
   type DeleteBundleResponse,
   type DeleteBundlesOptions,
   type DeleteBundlesResult,
@@ -19,6 +22,7 @@ import {
   type DiffRequest,
   type DiffResponse,
   type EntryRecord,
+  type GetOrSetOptions,
   type GetOrSetOutcome,
   type GetOrSetRequest,
   type GetRequest,
@@ -26,11 +30,14 @@ import {
   type ListBundlesRequest,
   type ListEntriesRequest,
   type ListEntriesResponse,
+  type ObserveEvent,
+  type OnObserveCallback,
   type Page,
   type ProducedAnswer,
   type SetRequest,
   type SetResponse,
   type VersionsRequest,
+  type WaitUntilFn,
 } from "./types.js";
 import {
   validateConcurrency,
@@ -164,17 +171,223 @@ export async function runDeleteBundles(
   return results;
 }
 
+function nowMs(): number {
+  return typeof globalThis.performance?.now === "function"
+    ? globalThis.performance.now()
+    : Date.now();
+}
+
+export function validateCacheMode(mode?: CacheMode): CacheMode {
+  if (mode === undefined || mode === "active" || mode === "observe") {
+    return mode ?? "active";
+  }
+  throw new Error(`mode must be "active" or "observe"`);
+}
+
+function toSemcacheError(err: unknown): SemcacheError {
+  if (err instanceof SemcacheError) return err;
+  return new SemcacheError({
+    kind: "internal",
+    status: 500,
+    detail: err instanceof Error ? err.message : String(err),
+  });
+}
+
+async function safeInvokeOnObserve(
+  callback: OnObserveCallback | undefined,
+  event: ObserveEvent,
+): Promise<void> {
+  if (!callback) return;
+  try {
+    await callback(event);
+  } catch {
+    // Observability callbacks must never break the caller's live workflow.
+  }
+}
+
 export async function runGetOrSet(params: {
   client: PlumbingClient;
   cacheId: string;
   req: GetOrSetRequest;
   produce: () => ProducedAnswer | Promise<ProducedAnswer>;
-  opts?: CallOptions;
+  opts?: GetOrSetOptions;
   defaultExpireInSeconds?: number;
 }): Promise<GetOrSetOutcome> {
   const { client, cacheId, req, produce, opts, defaultExpireInSeconds } = params;
+  const mode = validateCacheMode(opts?.mode);
   const signal = combineSignals(req.signal, opts?.signal);
   const lookupTimeoutMs = opts?.timeoutMs ?? client.defaultGetTimeoutMs;
+
+  if (mode === "observe") {
+    const effectiveVersion = req.bundleVersion ?? DEFAULT_BUNDLE_VERSION;
+    const lookupStarted = nowMs();
+
+    type ShadowLookupResult =
+      | { ok: true; candidate?: Candidate; latencyMs: number }
+      | { ok: false; error: SemcacheError; latencyMs: number };
+
+    const shadowLookupPromise: Promise<ShadowLookupResult> = client
+      .get(
+        cacheId,
+        {
+          bundleId: req.bundleId,
+          bundleVersion: req.bundleVersion,
+          question: req.question,
+          k: 1,
+          consistent: req.consistent,
+        },
+        {
+          timeoutMs: lookupTimeoutMs,
+          signal,
+          keyring: opts?.keyring,
+        },
+      )
+      .then(
+        (res): ShadowLookupResult => ({
+          ok: true,
+          candidate: res.candidates[0],
+          latencyMs: Math.max(0, Math.round(nowMs() - lookupStarted)),
+        }),
+        (err): ShadowLookupResult => ({
+          ok: false,
+          error: toSemcacheError(err),
+          latencyMs: Math.max(0, Math.round(nowMs() - lookupStarted)),
+        }),
+      );
+
+    let produced: ProducedAnswer;
+    try {
+      produced = await produce();
+    } catch (err) {
+      // Ensure the parallel shadow lookup never leaks an unhandled rejection.
+      void shadowLookupPromise.catch(() => {});
+      throw err;
+    }
+
+    validateTtl(produced.expireInSeconds, produced.expireAt);
+
+    const finalizeShadow = async (): Promise<ObserveEvent> => {
+      const lookup = await shadowLookupPromise;
+      const cacheable = produced.cacheable ?? true;
+
+      if (!lookup.ok) {
+        const event: ObserveEvent = {
+          cacheId,
+          bundleId: req.bundleId,
+          bundleVersion: effectiveVersion,
+          question: req.question,
+          hit: false,
+          liveAnswer: produced.answer,
+          stored: false,
+          degraded: true,
+          lookupLatencyMs: lookup.latencyMs,
+          degradeError: lookup.error,
+        };
+        await safeInvokeOnObserve(opts?.onObserve, event);
+        return event;
+      }
+
+      if (lookup.candidate) {
+        const event: ObserveEvent = {
+          cacheId,
+          bundleId: req.bundleId,
+          bundleVersion: effectiveVersion,
+          question: req.question,
+          hit: true,
+          liveAnswer: produced.answer,
+          cachedAnswer: lookup.candidate.answer,
+          matchedQuestion: lookup.candidate.question,
+          matchedBy: lookup.candidate.matchedBy,
+          probability: lookup.candidate.probability,
+          etag: lookup.candidate.etag,
+          revision: lookup.candidate.revision,
+          stored: false,
+          degraded: false,
+          lookupLatencyMs: lookup.latencyMs,
+        };
+        await safeInvokeOnObserve(opts?.onObserve, event);
+        return event;
+      }
+
+      let stored = false;
+      let etag: string | undefined;
+      let revision: number | undefined;
+      let storeError: SemcacheError | undefined;
+
+      if (cacheable) {
+        const expireInSeconds =
+          produced.expireInSeconds === undefined && produced.expireAt === undefined
+            ? defaultExpireInSeconds
+            : produced.expireInSeconds;
+        try {
+          const setRes = await client.set(
+            cacheId,
+            {
+              bundleId: req.bundleId,
+              bundleVersion: req.bundleVersion,
+              question: req.question,
+              answer: produced.answer,
+              expireInSeconds,
+              expireAt: produced.expireAt,
+            },
+            {
+              signal,
+              keyring: opts?.keyring,
+            },
+          );
+          stored = setRes.stored;
+          etag = setRes.etag;
+          revision = setRes.revision;
+        } catch (err) {
+          stored = false;
+          storeError = toSemcacheError(err);
+        }
+      }
+
+      const event: ObserveEvent = {
+        cacheId,
+        bundleId: req.bundleId,
+        bundleVersion: effectiveVersion,
+        question: req.question,
+        hit: false,
+        liveAnswer: produced.answer,
+        stored,
+        degraded: false,
+        lookupLatencyMs: lookup.latencyMs,
+      };
+      if (etag !== undefined) event.etag = etag;
+      if (revision !== undefined) event.revision = revision;
+      if (storeError !== undefined) event.storeError = storeError;
+
+      await safeInvokeOnObserve(opts?.onObserve, event);
+      return event;
+    };
+
+    if (opts?.waitUntil) {
+      const bg = finalizeShadow().catch(() => {});
+      opts.waitUntil(bg);
+      return {
+        hit: false,
+        degraded: false,
+        answer: produced.answer,
+        stored: false,
+      };
+    }
+
+    const observed = await finalizeShadow();
+    const outcome: Extract<GetOrSetOutcome, { hit: false }> = {
+      hit: false,
+      degraded: observed.degraded,
+      answer: produced.answer,
+      stored: observed.stored,
+      observed,
+    };
+    if (observed.etag !== undefined && !observed.hit) outcome.etag = observed.etag;
+    if (observed.revision !== undefined && !observed.hit) outcome.revision = observed.revision;
+    if (observed.degradeError !== undefined) outcome.degradeError = observed.degradeError;
+    if (observed.storeError !== undefined) outcome.storeError = observed.storeError;
+    return outcome;
+  }
 
   let degraded = false;
   let degradeError: SemcacheError | undefined;
@@ -289,13 +502,16 @@ export async function runGetOrSet(params: {
 }
 
 /**
- * Cache-scoped porcelain handle bound to a single `cacheId`, with optional per-cache `keyring`
- * and `defaultExpireInSeconds`.
+ * Cache-scoped porcelain handle bound to a single `cacheId`, with optional per-cache `keyring`,
+ * `defaultExpireInSeconds`, and default `mode` (`"active"` or `"observe"`).
  */
 export class CacheHandle {
   readonly cacheId: string;
   readonly keyring?: Keyring;
   readonly defaultExpireInSeconds?: number;
+  readonly mode: CacheMode;
+  readonly onObserve?: OnObserveCallback;
+  readonly waitUntil?: WaitUntilFn;
   private readonly client: PlumbingClient;
 
   constructor(client: PlumbingClient, cacheId: string, opts?: CacheOptions) {
@@ -305,6 +521,14 @@ export class CacheHandle {
     if (opts?.defaultExpireInSeconds !== undefined) {
       this.defaultExpireInSeconds = validateDefaultExpireInSeconds(opts.defaultExpireInSeconds);
     }
+    this.mode = validateCacheMode(opts?.mode);
+    this.onObserve = opts?.onObserve;
+    this.waitUntil = opts?.waitUntil;
+  }
+
+  /** @internal */
+  get defaultGetTimeoutMs(): number {
+    return this.client.defaultGetTimeoutMs;
   }
 
   private mergeCallOptions(opts?: CallOptions): CallOptions | undefined {
@@ -314,6 +538,17 @@ export class CacheHandle {
       signal: opts?.signal,
       timeoutMs: opts?.timeoutMs,
       keyring,
+    };
+  }
+
+  private mergeGetOrSetOptions(opts?: GetOrSetOptions): GetOrSetOptions {
+    return {
+      signal: opts?.signal,
+      timeoutMs: opts?.timeoutMs,
+      keyring: opts?.keyring ?? this.keyring,
+      mode: opts?.mode ?? this.mode,
+      onObserve: opts?.onObserve ?? this.onObserve,
+      waitUntil: opts?.waitUntil ?? this.waitUntil,
     };
   }
 
@@ -335,14 +570,14 @@ export class CacheHandle {
   getOrSet(
     req: GetOrSetRequest,
     produce: () => ProducedAnswer | Promise<ProducedAnswer>,
-    opts?: CallOptions,
+    opts?: GetOrSetOptions,
   ): Promise<GetOrSetOutcome> {
     return runGetOrSet({
       client: this.client,
       cacheId: this.cacheId,
       req,
       produce,
-      opts: this.mergeCallOptions(opts),
+      opts: this.mergeGetOrSetOptions(opts),
       defaultExpireInSeconds: this.defaultExpireInSeconds,
     });
   }
@@ -457,6 +692,14 @@ export class BundleHandle {
 
   get cacheId(): string {
     return this.cache.cacheId;
+  }
+
+  get cacheHandle(): CacheHandle {
+    return this.cache;
+  }
+
+  get mode(): CacheMode {
+    return this.cache.mode;
   }
 
   version(nextVersion: string): BundleHandle {

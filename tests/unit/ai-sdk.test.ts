@@ -1,0 +1,580 @@
+import { generateText, jsonSchema, Output, streamText, wrapLanguageModel } from "ai";
+import type {
+  LanguageModelV3Middleware,
+  LanguageModelV4,
+  LanguageModelV4CallOptions,
+  LanguageModelV4GenerateResult,
+  LanguageModelV4Middleware,
+  LanguageModelV4StreamPart,
+  LanguageModelV4StreamResult,
+} from "@ai-sdk/provider";
+import { describe, expect, it } from "vitest";
+import {
+  extractQuestionFromPrompt,
+  semcacheMiddleware,
+  type SemcacheAiSdkHitEvent,
+  type SemcacheAiSdkMissEvent,
+} from "../../src/ai-sdk.js";
+import { Keyring, SemcacheClient, type ObserveEvent } from "../../src/index.js";
+
+const CACHE_ID = "01960000-0000-7000-8000-000000000001";
+
+function jsonResp(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+function createInMemorySemcache(options?: { encrypted?: boolean; failGetStatus?: number }) {
+  const store = new Map<string, { question: string; answer: string; revision: number }>();
+  const ops: Array<{ op: string; body: Record<string, unknown> }> = [];
+
+  const fetchImpl: typeof globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    const op = url.split("/").pop()!;
+    const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+    ops.push({ op, body });
+
+    if (op === "get") {
+      if (options?.failGetStatus) {
+        return jsonResp(
+          {
+            title: "error",
+            status: options.failGetStatus,
+            detail: `forced ${options.failGetStatus}`,
+            kind: options.failGetStatus === 401 ? "unauthorized" : "unavailable",
+          },
+          options.failGetStatus,
+        );
+      }
+      const key = `${String(body.bundle_id)}|${String(body.bundle_version ?? "default")}`;
+      const match = store.get(key);
+      if (!match) {
+        return jsonResp({
+          cache_id: CACHE_ID,
+          encrypted: Boolean(options?.encrypted),
+          candidates: [],
+          reason: "no_entries",
+        });
+      }
+      return jsonResp({
+        cache_id: CACHE_ID,
+        encrypted: Boolean(options?.encrypted),
+        candidates: [
+          {
+            question: match.question,
+            answer: match.answer,
+            etag: "ef".repeat(32),
+            revision: match.revision,
+            probability: 0.98,
+            matched_by: match.question === body.question ? "exact_text" : "meaning",
+          },
+        ],
+      });
+    }
+
+    if (op === "set") {
+      const key = `${String(body.bundle_id)}|${String(body.bundle_version ?? "default")}`;
+      const prev = store.get(key);
+      const revision = (prev?.revision ?? 0) + 1;
+      store.set(key, {
+        question: String(body.question),
+        answer: String(body.answer),
+        revision,
+      });
+      return jsonResp({
+        cache_id: CACHE_ID,
+        stored: true,
+        etag: "12".repeat(32),
+        revision,
+      });
+    }
+
+    throw new Error(`unexpected op: ${op}`);
+  };
+
+  const client = new SemcacheClient({
+    endpoint: "http://localhost:8080",
+    apiKey: "semc_test",
+    fetch: fetchImpl,
+  });
+
+  return { client, store, ops };
+}
+
+function createFakeModel(opts?: {
+  generateImpl?: (
+    call: LanguageModelV4CallOptions,
+    callIndex: number,
+  ) => Promise<LanguageModelV4GenerateResult>;
+  streamImpl?: (
+    call: LanguageModelV4CallOptions,
+    callIndex: number,
+  ) => Promise<LanguageModelV4StreamResult>;
+}): { model: LanguageModelV4; generateCalls: number[]; streamCalls: number[] } {
+  const generateCalls: number[] = [];
+  const streamCalls: number[] = [];
+
+  const model: LanguageModelV4 = {
+    specificationVersion: "v4",
+    provider: "test-provider",
+    modelId: "test-model-1",
+    supportedUrls: {},
+    async doGenerate(call) {
+      const idx = generateCalls.length + 1;
+      generateCalls.push(idx);
+      if (opts?.generateImpl) {
+        return await opts.generateImpl(call, idx);
+      }
+      return {
+        content: [{ type: "text", text: `Live answer #${idx}` }],
+        finishReason: { unified: "stop", raw: "stop" },
+        usage: {
+          inputTokens: { total: 100, noCache: 100, cacheRead: 0, cacheWrite: 0 },
+          outputTokens: { total: 20, text: 20, reasoning: 0 },
+        },
+        warnings: [],
+      };
+    },
+    async doStream(call) {
+      const idx = streamCalls.length + 1;
+      streamCalls.push(idx);
+      if (opts?.streamImpl) {
+        return await opts.streamImpl(call, idx);
+      }
+      const chunks: LanguageModelV4StreamPart[] = [
+        { type: "stream-start", warnings: [] },
+        { type: "text-start", id: "t-1" },
+        { type: "text-delta", id: "t-1", delta: `Streamed ` },
+        { type: "text-delta", id: "t-1", delta: `answer #${idx}` },
+        { type: "text-end", id: "t-1" },
+        {
+          type: "finish",
+          finishReason: { unified: "stop", raw: "stop" },
+          usage: {
+            inputTokens: { total: 80, noCache: 80, cacheRead: 0, cacheWrite: 0 },
+            outputTokens: { total: 12, text: 12, reasoning: 0 },
+          },
+        },
+      ];
+      return {
+        stream: new ReadableStream<LanguageModelV4StreamPart>({
+          start(controller) {
+            for (const c of chunks) controller.enqueue(c);
+            controller.close();
+          },
+        }),
+      };
+    },
+  };
+
+  return { model, generateCalls, streamCalls };
+}
+
+describe("@semcache/sdk/ai-sdk Vercel AI SDK middleware", () => {
+  it("should satisfy LanguageModelV4Middleware and LanguageModelV3Middleware types at compile time", () => {
+    const { client } = createInMemorySemcache();
+    const cache = client.cache(CACHE_ID);
+
+    const v4Middleware = semcacheMiddleware({ cache, bundleId: "docs", bundleVersion: "v1" });
+    const v3Middleware = semcacheMiddleware({
+      cache,
+      bundleId: "docs",
+      bundleVersion: "v1",
+      specificationVersion: "v3",
+    });
+
+    const checkV4: LanguageModelV4Middleware = v4Middleware;
+    const checkV3: LanguageModelV3Middleware = v3Middleware;
+
+    expect(checkV4.specificationVersion).toBe("v4");
+    expect(checkV3.specificationVersion).toBe("v3");
+  });
+
+  it("should cache and replay generateText hits via real wrapLanguageModel with zero extra LLM calls", async () => {
+    const { client } = createInMemorySemcache();
+    const cache = client.cache(CACHE_ID, { defaultExpireInSeconds: 3600 });
+    const { model, generateCalls } = createFakeModel();
+    const hits: SemcacheAiSdkHitEvent[] = [];
+    const misses: SemcacheAiSdkMissEvent[] = [];
+
+    const wrapped = wrapLanguageModel({
+      model,
+      middleware: semcacheMiddleware({
+        cache,
+        onHit: (ev) => {
+          hits.push(ev);
+        },
+        onMiss: (ev) => {
+          misses.push(ev);
+        },
+      }),
+    });
+
+    const first = await generateText({
+      model: wrapped,
+      prompt: "What is the deductible for flood damage?",
+      providerOptions: {
+        semcache: { bundleId: "policy-44cfr", bundleVersion: "v2024" },
+      },
+    });
+    expect(first.text).toBe("Live answer #1");
+    expect(generateCalls).toEqual([1]);
+    expect(misses).toHaveLength(1);
+    expect(misses[0]!.stored).toBe(true);
+
+    // Rephrased question against the same bundle + version hits Semcache and skips the LLM
+    const second = await generateText({
+      model: wrapped,
+      prompt: "How much is the flood deductible?",
+      providerOptions: {
+        semcache: { bundleId: "policy-44cfr", bundleVersion: "v2024" },
+      },
+    });
+    expect(second.text).toBe("Live answer #1");
+    expect(generateCalls).toEqual([1]);
+    expect(hits).toHaveLength(1);
+    expect(hits[0]!.matchedBy).toBe("meaning");
+    expect(second.providerMetadata?.semcache?.hit).toBe(true);
+    expect(second.providerMetadata?.semcache?.bundleId).toBe("policy-44cfr");
+  });
+
+  it("should stream misses through in real time, store on stop, and replay cached stream hits", async () => {
+    const { client } = createInMemorySemcache();
+    const bundle = client.cache(CACHE_ID).bundle("handbook", "v2");
+    const { model, streamCalls } = createFakeModel();
+    const hits: SemcacheAiSdkHitEvent[] = [];
+
+    const wrapped = wrapLanguageModel({
+      model,
+      middleware: semcacheMiddleware({
+        cache: bundle,
+        onHit: (ev) => {
+          hits.push(ev);
+        },
+      }),
+    });
+
+    const firstStream = streamText({
+      model: wrapped,
+      prompt: "What is the parental leave policy?",
+    });
+    expect(await firstStream.text).toBe("Streamed answer #1");
+    expect(streamCalls).toEqual([1]);
+
+    const secondStream = streamText({
+      model: wrapped,
+      prompt: "How much parental leave do employees get?",
+    });
+    expect(await secondStream.text).toBe("Streamed answer #1");
+    expect(streamCalls).toEqual([1]);
+    expect(hits).toHaveLength(1);
+    expect(hits[0]!.operation).toBe("stream");
+    const meta = await secondStream.providerMetadata;
+    expect(meta?.semcache?.hit).toBe(true);
+  });
+
+  it("should support observe-only mode on generateText and streamText without altering live outputs", async () => {
+    const { client } = createInMemorySemcache();
+    const bundle = client.cache(CACHE_ID).bundle("contracts", "v1");
+    const { model, generateCalls, streamCalls } = createFakeModel();
+    const observed: ObserveEvent[] = [];
+
+    const wrapped = wrapLanguageModel({
+      model,
+      middleware: semcacheMiddleware({
+        cache: bundle,
+        mode: "observe",
+        onObserve: (ev) => {
+          observed.push(ev);
+        },
+      }),
+    });
+
+    const first = await generateText({
+      model: wrapped,
+      prompt: "What is the termination notice?",
+    });
+    expect(first.text).toBe("Live answer #1");
+
+    const second = await generateText({
+      model: wrapped,
+      prompt: "How much notice is needed to terminate?",
+    });
+    expect(second.text).toBe("Live answer #2");
+    expect(generateCalls).toEqual([1, 2]);
+    expect(observed).toHaveLength(2);
+    expect(observed[0]!.hit).toBe(false);
+    expect(observed[0]!.stored).toBe(true);
+    expect(observed[1]!.hit).toBe(true);
+    expect(observed[1]!.cachedAnswer).toBe("Live answer #1");
+    expect(observed[1]!.liveAnswer).toBe("Live answer #2");
+
+    // Stream observe hit also serves fresh live stream while comparing against cached answer
+    const third = streamText({
+      model: wrapped,
+      prompt: "Termination notice period?",
+    });
+    expect(await third.text).toBe("Streamed answer #1");
+    expect(streamCalls).toEqual([1]);
+    expect(observed).toHaveLength(3);
+    expect(observed[2]!.hit).toBe(true);
+    expect(observed[2]!.cachedAnswer).toBe("Live answer #1");
+    expect(observed[2]!.liveAnswer).toBe("Streamed answer #1");
+  });
+
+  it("should isolate structured JSON output from plain text on the same bundle version", async () => {
+    const { client, ops } = createInMemorySemcache();
+    const bundle = client.cache(CACHE_ID).bundle("policy", "v1");
+    const { model, generateCalls } = createFakeModel({
+      generateImpl: async (call) => {
+        const text =
+          call.responseFormat?.type === "json"
+            ? JSON.stringify({ days: 30 })
+            : "30 days written notice.";
+        return {
+          content: [{ type: "text", text }],
+          finishReason: { unified: "stop", raw: "stop" },
+          usage: {
+            inputTokens: { total: 50, noCache: 50, cacheRead: 0, cacheWrite: 0 },
+            outputTokens: { total: 10, text: 10, reasoning: 0 },
+          },
+          warnings: [],
+        };
+      },
+    });
+
+    const wrapped = wrapLanguageModel({
+      model,
+      middleware: semcacheMiddleware({ cache: bundle }),
+    });
+
+    const plain = await generateText({
+      model: wrapped,
+      prompt: "What is the notice period?",
+    });
+    expect(plain.text).toBe("30 days written notice.");
+
+    const daysSchema = jsonSchema<{ days: number }>({
+      type: "object",
+      properties: { days: { type: "number" } },
+      required: ["days"],
+      additionalProperties: false,
+    });
+
+    const structured = await generateText({
+      model: wrapped,
+      prompt: "What is the notice period?",
+      output: Output.object({ schema: daysSchema }),
+    });
+    expect(structured.output).toEqual({ days: 30 });
+    expect(generateCalls).toEqual([1, 2]);
+
+    // Second structured call with same schema hits the structured cache bucket
+    const structuredAgain = await generateText({
+      model: wrapped,
+      prompt: "How many days notice?",
+      output: Output.object({ schema: daysSchema }),
+    });
+    expect(structuredAgain.output).toEqual({ days: 30 });
+    expect(generateCalls).toEqual([1, 2]);
+
+    const getVersions = ops.filter((o) => o.op === "get").map((o) => o.body.bundle_version);
+    expect(getVersions[0]).toBe("v1");
+    expect(String(getVersions[1])).toMatch(/^v1\|json=[0-9a-f]{16}$/);
+  });
+
+  it("should never cache tool calls, non-stop finish reasons, or cancelled streams", async () => {
+    const { client, ops } = createInMemorySemcache();
+    const bundle = client.cache(CACHE_ID).bundle("docs", "v1");
+    const misses: SemcacheAiSdkMissEvent[] = [];
+
+    const { model } = createFakeModel({
+      generateImpl: async () => ({
+        content: [{ type: "text", text: "Truncated..." }],
+        finishReason: { unified: "length", raw: "length" },
+        usage: {
+          inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 },
+          outputTokens: { total: 10, text: 10, reasoning: 0 },
+        },
+        warnings: [],
+      }),
+      streamImpl: async () => ({
+        stream: new ReadableStream<LanguageModelV4StreamPart>({
+          start(controller) {
+            controller.enqueue({ type: "stream-start", warnings: [] });
+            controller.enqueue({ type: "text-start", id: "t-1" });
+            controller.enqueue({ type: "text-delta", id: "t-1", delta: "Partial" });
+            // Consumer cancels before finish
+          },
+        }),
+      }),
+    });
+
+    const wrapped = wrapLanguageModel({
+      model,
+      middleware: semcacheMiddleware({
+        cache: bundle,
+        onMiss: (ev) => {
+          misses.push(ev);
+        },
+      }),
+    });
+
+    const truncated = await generateText({
+      model: wrapped,
+      prompt: "Summarize the whole manual",
+    });
+    expect(truncated.text).toBe("Truncated...");
+    expect(misses[0]!.stored).toBe(false);
+    expect(misses[0]!.skippedReason).toBe("finish_reason:length");
+    expect(ops.filter((o) => o.op === "set")).toHaveLength(0);
+
+    // Direct stream cancellation must never store partial output
+    const streamRes = await wrapped.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "Read partial" }] }],
+    });
+    const reader = streamRes.stream.getReader();
+    await reader.read(); // stream-start
+    await reader.read(); // text-start
+    await reader.read(); // text-delta "Partial"
+    await reader.cancel();
+
+    expect(ops.filter((o) => o.op === "set")).toHaveLength(0);
+  });
+
+  it("should bypass cleanly when bundleId is missing or cacheable is false, and fail open on 503", async () => {
+    const { client, ops } = createInMemorySemcache({ failGetStatus: 503 });
+    const cache = client.cache(CACHE_ID);
+    const { model, generateCalls } = createFakeModel();
+
+    const wrapped = wrapLanguageModel({
+      model,
+      middleware: semcacheMiddleware({ cache }),
+    });
+
+    // Missing bundleId -> zero Semcache calls
+    const noBundle = await generateText({ model: wrapped, prompt: "Hello" });
+    expect(noBundle.text).toBe("Live answer #1");
+    expect(ops).toHaveLength(0);
+
+    // cacheable: false -> zero Semcache calls
+    const uncacheable = await generateText({
+      model: wrapped,
+      prompt: "My private balance?",
+      providerOptions: {
+        semcache: { bundleId: "billing", cacheable: false },
+      },
+    });
+    expect(uncacheable.text).toBe("Live answer #2");
+    expect(ops).toHaveLength(0);
+
+    // 503 on get retries up to default maxAttempts (3) then degrades cleanly to live LLM
+    const degraded = await generateText({
+      model: wrapped,
+      prompt: "What is the SLA?",
+      providerOptions: {
+        semcache: { bundleId: "docs", bundleVersion: "v1" },
+      },
+    });
+    expect(degraded.text).toBe("Live answer #3");
+    expect(generateCalls).toEqual([1, 2, 3]);
+    expect(ops.filter((o) => o.op === "get")).toHaveLength(3);
+    expect(ops.filter((o) => o.op === "set")).toHaveLength(0);
+  });
+
+  it("should propagate 401 in active mode, isolate by model when scopeByModel is true, and honor resolveContext + waitUntil", async () => {
+    const { client: badClient } = createInMemorySemcache({ failGetStatus: 401 });
+    const { model: badModel } = createFakeModel();
+    const activeWrapped = wrapLanguageModel({
+      model: badModel,
+      middleware: semcacheMiddleware({
+        cache: badClient.cache(CACHE_ID).bundle("docs", "v1"),
+      }),
+    });
+    await expect(generateText({ model: activeWrapped, prompt: "Hi?" })).rejects.toThrow(
+      /unauthorized/,
+    );
+
+    const { client, ops } = createInMemorySemcache();
+    const { model } = createFakeModel();
+    const bgTasks: Promise<unknown>[] = [];
+
+    const scopedWrapped = wrapLanguageModel({
+      model,
+      middleware: semcacheMiddleware({
+        cache: client.cache(CACHE_ID),
+        scopeByModel: true,
+        resolveContext: () => ({
+          bundleId: "custom-bundle",
+          bundleVersion: "v9",
+          question: "Explicit custom question?",
+        }),
+        waitUntil: (p) => {
+          bgTasks.push(p);
+        },
+      }),
+    });
+
+    const res = await generateText({ model: scopedWrapped, prompt: "Ignored verbose RAG prompt" });
+    expect(res.text).toBe("Live answer #1");
+    expect(bgTasks).toHaveLength(1);
+    await Promise.all(bgTasks);
+
+    const setCall = ops.find((o) => o.op === "set");
+    expect(setCall?.body.bundle_id).toBe("custom-bundle");
+    expect(setCall?.body.bundle_version).toBe("v9|model=test-provider/test-model-1");
+    expect(setCall?.body.question).toBe("Explicit custom question?");
+  });
+
+  it("should encrypt and decrypt cached AI SDK responses locally when Keyring is configured", async () => {
+    const keyring = new Keyring(Keyring.generateKey());
+    const { client, store } = createInMemorySemcache({ encrypted: true });
+    const bundle = client.cache(CACHE_ID, { keyring }).bundle("board-deck", "v1");
+    const { model, generateCalls } = createFakeModel();
+
+    const wrapped = wrapLanguageModel({
+      model,
+      middleware: semcacheMiddleware({ cache: bundle }),
+    });
+
+    const first = await generateText({ model: wrapped, prompt: "What is the ARR?" });
+    expect(first.text).toBe("Live answer #1");
+    const rawStored = store.get("board-deck|v1")?.answer;
+    expect(rawStored).toBeDefined();
+    expect(rawStored).not.toContain("Live answer #1");
+
+    const second = await generateText({ model: wrapped, prompt: "Annual recurring revenue?" });
+    expect(second.text).toBe("Live answer #1");
+    expect(generateCalls).toEqual([1]);
+  });
+
+  it("should skip extraction for tool-loop prompts and multimodal user messages", () => {
+    expect(
+      extractQuestionFromPrompt([
+        { role: "user", content: [{ type: "text", text: "Check policy" }] },
+        { role: "tool", content: [{ type: "tool-result" }] },
+      ]),
+    ).toBeUndefined();
+
+    expect(
+      extractQuestionFromPrompt([
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "What is in this image?" },
+            { type: "file" },
+          ],
+        },
+      ]),
+    ).toBeUndefined();
+
+    expect(
+      extractQuestionFromPrompt([
+        { role: "system", content: "You are helpful." },
+        { role: "user", content: [{ type: "text", text: "  What is the SLA?  " }] },
+      ]),
+    ).toBe("What is the SLA?");
+  });
+});

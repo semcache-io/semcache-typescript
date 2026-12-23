@@ -36,6 +36,7 @@ import {
   type DiffResponse,
   type DiffSide,
   type EntryRecord,
+  type GetOrSetOptions,
   type GetOrSetOutcome,
   type GetOrSetRequest,
   type GetRequest,
@@ -658,7 +659,7 @@ export class SemcacheClient implements PlumbingClient {
     cacheId: string,
     req: GetOrSetRequest,
     produce: () => ProducedAnswer | Promise<ProducedAnswer>,
-    opts?: CallOptions,
+    opts?: GetOrSetOptions,
   ): Promise<GetOrSetOutcome> {
     return runGetOrSet({
       client: this,
