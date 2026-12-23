@@ -404,7 +404,7 @@ describe("@semcache/sdk plumbing", () => {
     const cases: Array<[ErrorKind, number, boolean, boolean]> = [
       ["unavailable", 503, true, true],
       ["rate_limited", 429, true, true],
-      ["deadline_exceeded", 504, true, true],
+      ["deadline_exceeded", 504, false, true],
       ["invalid_input", 400, false, false],
       ["unauthorized", 401, false, false],
       ["forbidden", 403, false, false],
@@ -1367,6 +1367,115 @@ describe("@semcache/sdk plumbing", () => {
       expect(res.candidates[0]?.revision).toBe(2);
     } finally {
       globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("should send stable Idempotency-Key across mutation retries, map 408/422, skip 504 retries, and wrap malformed 2xx JSON", async () => {
+    const readHeader = (headers: HeadersInit | undefined, name: string): string | undefined => {
+      if (!headers) return undefined;
+      const target = name.toLowerCase();
+      if (headers instanceof Headers) return headers.get(target) ?? undefined;
+      if (Array.isArray(headers)) {
+        return headers.find(([k]) => k.toLowerCase() === target)?.[1];
+      }
+      for (const [k, v] of Object.entries(headers)) {
+        if (k.toLowerCase() === target) return v;
+      }
+      return undefined;
+    };
+
+    const seenKeys: Record<string, string[]> = { set: [], delete: [], "delete-bundle": [] };
+    let opAttempt = 0;
+
+    const retryClient = new SemcacheClient({
+      endpoint: "http://localhost:8080",
+      apiKey: "semc_test",
+      retry: { maxAttempts: 3, initialBackoffMs: 1, maxBackoffMs: 5 },
+      fetch: async (input, init) => {
+        const op = String(input).split("/").pop()!;
+        const key = readHeader(init?.headers, "Idempotency-Key");
+        if (op in seenKeys && key) {
+          seenKeys[op]!.push(key);
+        }
+        opAttempt++;
+        if (opAttempt === 1) {
+          return problemResp({ kind: "unavailable", detail: "retry me" }, 503);
+        }
+        if (op === "set") {
+          return jsonResp({ cache_id: CID, stored: true, etag: "aa".repeat(32), revision: 1 });
+        }
+        return jsonResp({ cache_id: CID, deleted: true });
+      },
+    });
+
+    opAttempt = 0;
+    await retryClient.set(CID, { bundleId: "b1", question: "Q?", answer: "A" });
+    opAttempt = 1; // succeed immediately on second distinct set
+    await retryClient.set(CID, { bundleId: "b1", question: "Q2?", answer: "A2" });
+
+    opAttempt = 0;
+    await retryClient.delete(CID, { bundleId: "b1", question: "Q?" });
+
+    opAttempt = 0;
+    await retryClient.deleteBundle(CID, "b1");
+
+    expect(seenKeys.set).toHaveLength(3);
+    expect(seenKeys.set![0]).toBe(seenKeys.set![1]);
+    expect(seenKeys.set![2]).not.toBe(seenKeys.set![0]);
+    expect(seenKeys.delete).toHaveLength(2);
+    expect(seenKeys.delete![0]).toBe(seenKeys.delete![1]);
+    expect(seenKeys["delete-bundle"]).toHaveLength(2);
+    expect(seenKeys["delete-bundle"]![0]).toBe(seenKeys["delete-bundle"]![1]);
+
+    // 408 / 504 -> deadline_exceeded (never retried, still degradable); 422 -> invalid_input
+    for (const [status, expectedKind, degradable] of [
+      [408, "deadline_exceeded", true],
+      [504, "deadline_exceeded", true],
+      [422, "invalid_input", false],
+    ] as const) {
+      let calls = 0;
+      const errClient = new SemcacheClient({
+        endpoint: "http://localhost:8080",
+        retry: { maxAttempts: 3, initialBackoffMs: 1, maxBackoffMs: 5 },
+        fetch: async () => {
+          calls++;
+          return new Response("err", { status });
+        },
+      });
+      let caught: SemcacheError | undefined;
+      try {
+        await errClient.get(CID, { bundleId: "b1", question: "Q?" });
+      } catch (e) {
+        caught = e as SemcacheError;
+      }
+      expect(caught).toBeInstanceOf(SemcacheError);
+      expect(caught?.kind).toBe(expectedKind);
+      expect(caught?.status).toBe(status);
+      expect(caught?.isRetryable()).toBe(false);
+      expect(caught?.isDegradable()).toBe(degradable);
+      expect(calls).toBe(1);
+    }
+
+    // Malformed 2xx JSON or non-object payload -> SemcacheError(internal, 500), never retried
+    for (const rawBody of ["{broken", "[]"]) {
+      let calls = 0;
+      const badJsonClient = new SemcacheClient({
+        endpoint: "http://localhost:8080",
+        retry: { maxAttempts: 3, initialBackoffMs: 1, maxBackoffMs: 5 },
+        fetch: async () => {
+          calls++;
+          return new Response(rawBody, {
+            status: 200,
+            headers: { "content-type": "application/json", "x-request-id": "req-bad-2xx" },
+          });
+        },
+      });
+      await expect(badJsonClient.get(CID, { bundleId: "b1", question: "Q?" })).rejects.toMatchObject({
+        kind: "internal",
+        status: 500,
+        requestId: "req-bad-2xx",
+      });
+      expect(calls).toBe(1);
     }
   });
 });

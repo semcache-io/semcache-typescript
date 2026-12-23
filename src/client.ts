@@ -253,7 +253,7 @@ export class SemcacheClient implements PlumbingClient {
     cacheId: string,
     suffix: string,
     body: Record<string, unknown>,
-    opts: { retryable: boolean; timeoutMs: number; signal?: AbortSignal },
+    opts: { retryable: boolean; timeoutMs: number; signal?: AbortSignal; idempotencyKey?: string },
   ): Promise<T> {
     const path = cachePath(cacheId, suffix);
     const baseUrl = this.followRegionRedirects
@@ -267,6 +267,7 @@ export class SemcacheClient implements PlumbingClient {
       path,
       body,
       retryable: opts.retryable,
+      idempotencyKey: opts.idempotencyKey,
       timeoutMs: opts.timeoutMs,
       retry: this.retry,
       signal: opts.signal,
@@ -396,6 +397,7 @@ export class SemcacheClient implements PlumbingClient {
       req.onlyIfNew === true || req.ifMatch !== undefined || req.ifRevision !== undefined;
     const wire = await this.postCacheJson<WireSetResponse>(cacheId, "set", body, {
       retryable: !isConditional,
+      idempotencyKey: globalThis.crypto.randomUUID(),
       timeoutMs: opts?.timeoutMs ?? this.callTimeoutMs,
       signal: opts?.signal,
     });
@@ -416,6 +418,7 @@ export class SemcacheClient implements PlumbingClient {
     if (req.bundleVersion !== undefined) body.bundle_version = req.bundleVersion;
     const wire = await this.postCacheJson<WireDeleteResponse>(cacheId, "delete", body, {
       retryable: true,
+      idempotencyKey: globalThis.crypto.randomUUID(),
       timeoutMs: opts?.timeoutMs ?? this.callTimeoutMs,
       signal: opts?.signal,
     });
@@ -433,6 +436,7 @@ export class SemcacheClient implements PlumbingClient {
       { bundle_id: bundleId },
       {
         retryable: true,
+        idempotencyKey: globalThis.crypto.randomUUID(),
         timeoutMs: opts?.timeoutMs ?? this.callTimeoutMs,
         signal: opts?.signal,
       },

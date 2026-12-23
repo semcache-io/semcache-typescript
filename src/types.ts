@@ -23,7 +23,6 @@ export type ErrorKind =
 const RETRYABLE_KINDS: ReadonlySet<ErrorKind> = new Set<ErrorKind>([
   "unavailable",
   "rate_limited",
-  "deadline_exceeded",
 ]);
 
 const DEGRADABLE_KINDS: ReadonlySet<ErrorKind> = new Set<ErrorKind>([

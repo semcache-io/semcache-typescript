@@ -12,9 +12,11 @@ const STATUS_TO_KIND: Record<number, ErrorKind> = {
   403: "forbidden",
   404: "not_found",
   405: "method_not_allowed",
+  408: "deadline_exceeded",
   409: "conflict",
   413: "payload_too_large",
   421: "wrong_region",
+  422: "invalid_input",
   429: "rate_limited",
   502: "unavailable",
   503: "unavailable",
@@ -286,6 +288,7 @@ export async function requestJson<T>(params: {
   path: string;
   body?: Record<string, unknown>;
   retryable: boolean;
+  idempotencyKey?: string;
   timeoutMs: number;
   retry: ResolvedRetryPolicy;
   signal?: AbortSignal;
@@ -332,6 +335,9 @@ export async function requestJson<T>(params: {
     if (params.apiKey) {
       headers.authorization = `Bearer ${params.apiKey}`;
     }
+    if (params.idempotencyKey) {
+      headers["Idempotency-Key"] = params.idempotencyKey;
+    }
 
     let err: SemcacheError;
     try {
@@ -346,10 +352,40 @@ export async function requestJson<T>(params: {
       }
       const resp = await params.fetchImpl(`${activeBaseUrl}${params.path}`, init);
       if (resp.ok) {
-        return (await resp.json()) as T;
+        try {
+          const decoded = (await resp.json()) as unknown;
+          if (decoded === null || typeof decoded !== "object" || Array.isArray(decoded)) {
+            throw new SemcacheError({
+              kind: "internal",
+              status: 500,
+              detail: "unexpected non-object JSON response from server",
+              requestId: resp.headers.get("x-request-id") ?? undefined,
+            });
+          }
+          return decoded as T;
+        } catch (decodeErr) {
+          if (decodeErr instanceof SemcacheError) {
+            throw decodeErr;
+          }
+          if (params.signal?.aborted || timeoutSignal.aborted) {
+            throw decodeErr;
+          }
+          throw new SemcacheError({
+            kind: "internal",
+            status: 500,
+            detail:
+              decodeErr instanceof Error
+                ? `failed decoding JSON response: ${decodeErr.message}`
+                : "failed decoding JSON response",
+            requestId: resp.headers.get("x-request-id") ?? undefined,
+          });
+        }
       }
       err = await decodeErrorResponse(resp);
     } catch (caught) {
+      if (caught instanceof SemcacheError) {
+        throw caught;
+      }
       if (params.signal?.aborted) {
         throw new SemcacheError({
           kind: "deadline_exceeded",
@@ -419,6 +455,7 @@ export async function postJson<T>(params: {
   path: string;
   body: Record<string, unknown>;
   retryable: boolean;
+  idempotencyKey?: string;
   timeoutMs: number;
   retry: ResolvedRetryPolicy;
   signal?: AbortSignal;
