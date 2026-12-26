@@ -1617,4 +1617,43 @@ describe("@semcache/sdk plumbing", () => {
     await customClient.listRegions();
     expect(customUa).toBe("semcache-mcp/0.4.0");
   });
+
+  it("should preserve unavailable and no_match miss reasons on get and diff responses", async () => {
+    const client = new SemcacheClient({
+      endpoint: "http://localhost:8080",
+      apiKey: "semc_test",
+      fetch: async (input) => {
+        const op = String(input).split("/").pop();
+        if (op === "get") {
+          return jsonResp({
+            cache_id: CID,
+            encrypted: false,
+            candidates: [],
+            reason: "unavailable",
+          });
+        }
+        return jsonResp({
+          cache_id: CID,
+          encrypted: false,
+          question: "Q?",
+          from: { bundle_version: "v1", reason: "unavailable" },
+          to: { bundle_version: "v2", reason: "no_match" },
+        });
+      },
+    });
+
+    const got = await client.get(CID, { bundleId: "b1", question: "Q?" });
+    expect(got.candidates).toEqual([]);
+    expect(got.reason).toBe("unavailable");
+
+    const diff = await client.diff(CID, {
+      bundleId: "b1",
+      fromVersion: "v1",
+      toVersion: "v2",
+      question: "Q?",
+    });
+    expect(diff.from.reason).toBe("unavailable");
+    expect(diff.to.reason).toBe("no_match");
+    expect(diff.answerChanged).toBeUndefined();
+  });
 });

@@ -196,7 +196,7 @@ const deletions = await cache.deleteBundles(["old-doc-1", "old-doc-2"], {
 
 ## Client-Side Encryption
 
-Semcache supports zero-knowledge client-side AES-256-GCM encryption: answers are encrypted locally before reaching Semcache, and encryption keys never leave your application.
+Semcache supports client-side answer encryption (AES-256-GCM): answers are encrypted locally before reaching Semcache, and encryption keys never leave your application. Semcache still sees question text, bundle IDs, versions, encrypted answer size, and a per-cache equality digest (used to check whether two answers in the same cache match without reading them).
 
 ```ts
 import { Keyring, SemcacheClient } from "@semcache/sdk";

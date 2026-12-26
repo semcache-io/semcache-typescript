@@ -170,7 +170,7 @@ export interface RegionsResponse {
 }
 
 export type MatchedBy = "exact_text" | "meaning";
-export type NoCandidatesReason = "no_entries" | "no_match";
+export type NoCandidatesReason = "no_entries" | "no_match" | "unavailable";
 
 export interface Candidate {
   question: string;
