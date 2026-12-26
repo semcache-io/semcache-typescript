@@ -210,4 +210,23 @@ describe("@semcache/sdk crypto", () => {
     const wrongRing = new Keyring(new Uint8Array(32).fill(0x99));
     await expect(decryptAnswer(wrongRing, binding, payload)).rejects.toThrow(/key/i);
   });
+
+  it("should preserve leading UTF-8 BOM and reject non-string plaintext", async () => {
+    const cid = "01960000-0000-7000-8000-000000000001";
+    const binding = { cacheId: cid, bundleId: "b", bundleVersion: "v1", question: "Q?" };
+    const ring = new Keyring(Keyring.generateKey());
+
+    const bomAnswer = "\uFEFFabc";
+    const encrypted = await encryptAnswer(ring, binding, bomAnswer);
+    const decrypted = await decryptAnswer(ring, binding, encrypted);
+    expect(decrypted).toBe(bomAnswer);
+    expect(decrypted.charCodeAt(0)).toBe(0xfeff);
+
+    await expect(
+      encryptAnswer(ring, binding, null as unknown as string),
+    ).rejects.toThrow(TypeError);
+    await expect(
+      encryptAnswer(ring, binding, undefined as unknown as string),
+    ).rejects.toThrow(TypeError);
+  });
 });

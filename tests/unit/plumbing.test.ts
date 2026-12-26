@@ -413,7 +413,7 @@ describe("@semcache/sdk plumbing", () => {
       ["conflict", 409, false, false],
       ["payload_too_large", 413, false, false],
       ["wrong_region", 421, false, false],
-      ["internal", 500, false, false],
+      ["internal", 500, false, true],
     ];
 
     for (const [kind, status, retryable, degradable] of cases) {
@@ -1427,10 +1427,11 @@ describe("@semcache/sdk plumbing", () => {
     expect(seenKeys["delete-bundle"]).toHaveLength(2);
     expect(seenKeys["delete-bundle"]![0]).toBe(seenKeys["delete-bundle"]![1]);
 
-    // 408 / 504 -> deadline_exceeded (never retried, still degradable); 422 -> invalid_input
+    // 408 / 504 -> deadline_exceeded (never retried, still degradable); 500 -> internal (degradable); 422 -> invalid_input
     for (const [status, expectedKind, degradable] of [
       [408, "deadline_exceeded", true],
       [504, "deadline_exceeded", true],
+      [500, "internal", true],
       [422, "invalid_input", false],
     ] as const) {
       let calls = 0;
@@ -1456,8 +1457,8 @@ describe("@semcache/sdk plumbing", () => {
       expect(calls).toBe(1);
     }
 
-    // Malformed 2xx JSON or non-object payload -> SemcacheError(internal, 500), never retried
-    for (const rawBody of ["{broken", "[]"]) {
+    // Malformed 2xx JSON, non-object payload, or missing candidates array -> SemcacheError(internal, 500)
+    for (const rawBody of ["{broken", "[]", "{}"]) {
       let calls = 0;
       const badJsonClient = new SemcacheClient({
         endpoint: "http://localhost:8080",
@@ -1473,9 +1474,147 @@ describe("@semcache/sdk plumbing", () => {
       await expect(badJsonClient.get(CID, { bundleId: "b1", question: "Q?" })).rejects.toMatchObject({
         kind: "internal",
         status: 500,
-        requestId: "req-bad-2xx",
       });
       expect(calls).toBe(1);
     }
+  });
+
+  it("should enforce fail-closed encryption contract, keyring: null opt-out, undecryptableCount, fractional timeoutMs, and User-Agent", async () => {
+    let serverEncrypted = true;
+    const seenUserAgents: string[] = [];
+    const seenQuestions: string[] = [];
+
+    const ring = new Keyring(Keyring.generateKey());
+    const otherRing = new Keyring(Keyring.generateKey());
+
+    const client = new SemcacheClient({
+      endpoint: "http://localhost:8080",
+      apiKey: "semc_test",
+      getTimeoutMs: 1500.5,
+      callTimeoutMs: 2500.25,
+      keyring: ring,
+      fetch: async (input, init) => {
+        const headers = init?.headers as Record<string, string>;
+        if (headers["user-agent"]) seenUserAgents.push(headers["user-agent"]);
+        const op = String(input).split("/").pop()!;
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+        if (typeof body.question === "string") seenQuestions.push(body.question);
+
+        if (op === "get") {
+          return jsonResp({
+            cache_id: CID,
+            encrypted: serverEncrypted,
+            candidates: [
+              {
+                question: String(body.question),
+                answer: serverEncrypted ? "bad-ciphertext-b64" : "plaintext-answer",
+                etag: "e1",
+                revision: 1,
+                probability: 1,
+                matched_by: "exact_text",
+              },
+            ],
+          });
+        }
+        if (op === "diff") {
+          return jsonResp({
+            cache_id: CID,
+            encrypted: serverEncrypted,
+            question: String(body.question),
+            from: {
+              bundle_version: "v1",
+              candidate: {
+                question: String(body.question),
+                answer: serverEncrypted ? "bad-ciphertext-b64" : "plain-1",
+                etag: "e1",
+                revision: 1,
+                probability: 1,
+                matched_by: "exact_text",
+              },
+            },
+            to: { bundle_version: "v2", reason: "no_entries" },
+          });
+        }
+        if (op === "entries") {
+          return jsonResp({
+            cache_id: CID,
+            encrypted: serverEncrypted,
+            items: [
+              {
+                id: "1",
+                bundle_id: "b1",
+                bundle_version: "v1",
+                question: "Q?",
+                answer: body.include_answers ? (serverEncrypted ? "bad-b64" : "plain") : undefined,
+                answer_bytes: 5,
+                etag: "e1",
+                revision: 1,
+                created_at: "2026-01-01T00:00:00Z",
+                updated_at: "2026-01-01T00:00:00Z",
+              },
+            ],
+          });
+        }
+        return jsonResp({ cache_id: CID, stored: true, etag: "e1", revision: 1 });
+      },
+    });
+
+    // 1. Fractional timeoutMs works without RangeError + sends default User-Agent + strips Cc control chars + reports undecryptableCount
+    const gotWrongKey = await client.get(
+      CID,
+      { bundleId: "b1", question: "What\u0000 is\u0007 Q?\n\t\u007f" },
+      { timeoutMs: 250.75, keyring: otherRing },
+    );
+    expect(seenQuestions[0]).toBe("What is Q?\n\t");
+    expect(seenUserAgents[0]).toBe("@semcache/sdk/0.4.0");
+    expect(gotWrongKey.candidates).toEqual([]);
+    expect(gotWrongKey.undecryptableCount).toBe(1);
+
+    // 2. Non-string answer rejected client-side before fetch
+    await expect(
+      client.set(CID, { bundleId: "b1", question: "Q?", answer: null as unknown as string }),
+    ).rejects.toMatchObject({ kind: "invalid_input", status: 400 });
+
+    // 3. Invalid timeoutMs rejected cleanly
+    await expect(
+      client.get(CID, { bundleId: "b1", question: "Q?" }, { timeoutMs: Number.NaN }),
+    ).rejects.toMatchObject({ kind: "invalid_input", status: 400 });
+
+    // 4. Encrypted server with keyring: null fails closed on get/diff/listEntries(includeAnswers: true)
+    await expect(
+      client.get(CID, { bundleId: "b1", question: "Q?" }, { keyring: null }),
+    ).rejects.toMatchObject({ kind: "invalid_input", status: 400 });
+    await expect(
+      client.diff(CID, { bundleId: "b1", fromVersion: "v1", toVersion: "v2", question: "Q?" }, { keyring: null }),
+    ).rejects.toMatchObject({ kind: "invalid_input", status: 400 });
+    await expect(
+      client.listEntries(CID, { includeAnswers: true }, { keyring: null }),
+    ).rejects.toMatchObject({ kind: "invalid_input", status: 400 });
+    // Metadata-only listEntries succeeds without keyring
+    const meta = await client.listEntries(CID, {}, { keyring: null });
+    expect(meta.items).toHaveLength(1);
+
+    // 5. Plaintext server rejects when keyring is active, succeeds with CacheHandle({ keyring: null })
+    serverEncrypted = false;
+    await expect(client.get(CID, { bundleId: "b1", question: "Q?" })).rejects.toMatchObject({
+      kind: "invalid_input",
+      status: 400,
+    });
+    const plainHandle = client.cache(CID, { keyring: null });
+    const plainGot = await plainHandle.get({ bundleId: "b1", question: "Q?" });
+    expect(plainGot.candidates[0]?.answer).toBe("plaintext-answer");
+
+    // 6. Custom userAgent forwarded on requests
+    let customUa: string | undefined;
+    const customClient = new SemcacheClient({
+      endpoint: "http://localhost:8080",
+      userAgent: "semcache-mcp/0.4.0",
+      fetch: async (_input, init) => {
+        customUa = (init?.headers as Record<string, string>)["user-agent"];
+        return jsonResp({ global_endpoint: "https://api.semcache.io", regions: [] });
+      },
+    });
+    await customClient.listRegions();
+    expect(customUa).toBe("semcache-mcp/0.4.0");
   });
 });

@@ -17,7 +17,10 @@ export { BundleHandle, CacheHandle } from "./porcelain.js";
 export {
   DEFAULT_BUNDLE_VERSION,
   DEFAULT_ENDPOINT,
+  MAX_QUESTION_CHARS,
   SemcacheError,
+  sanitizeQuestion,
+  unicodeLength,
   type BundleDiffOptions,
   type BundleGetOptions,
   type BundleGetOrSetOptions,

@@ -1,7 +1,10 @@
 import { BundleHandle, CacheHandle, validateCacheMode } from "./porcelain.js";
 import {
   DEFAULT_BUNDLE_VERSION,
+  MAX_QUESTION_CHARS,
   SemcacheError,
+  sanitizeQuestion,
+  unicodeLength,
   type CacheMode,
   type Candidate,
   type MatchedBy,
@@ -9,7 +12,7 @@ import {
   type OnObserveCallback,
   type WaitUntilFn,
 } from "./types.js";
-import { validateTtl } from "./validation.js";
+import { validatePositiveTimeoutMs, validateTtl } from "./validation.js";
 
 /** JSON value compatible with `@ai-sdk/provider` `JSONValue`. */
 export type AiSdkJsonValue =
@@ -66,6 +69,8 @@ export interface AiSdkResponseFormat {
 export interface AiSdkCallOptions {
   prompt: ReadonlyArray<AiSdkPromptMessage>;
   responseFormat?: AiSdkResponseFormat;
+  tools?: ReadonlyArray<unknown>;
+  toolChoice?: unknown;
   abortSignal?: AbortSignal;
   providerOptions?: Record<string, unknown>;
 }
@@ -193,7 +198,11 @@ export interface SemcacheMiddlewareOptions<
   mode?: CacheMode;
   /** Lookup timeout override in milliseconds (defaults to client's `getTimeoutMs`). */
   lookupTimeoutMs?: number;
-  /** Relative TTL in seconds applied when neither request nor handle specifies one. */
+  /**
+   * Relative TTL in seconds overriding `cache.defaultExpireInSeconds` when the request does not
+   * specify its own TTL (precedence: `resolveContext` > `providerOptions.semcache` > middleware
+   * `expireInSeconds` > cache handle `defaultExpireInSeconds`).
+   */
   expireInSeconds?: number;
   /** Read-your-writes consistency flag for lookups. */
   consistent?: boolean;
@@ -203,9 +212,13 @@ export interface SemcacheMiddlewareOptions<
    */
   scopeByModel?: boolean;
   /**
-   * Maximum character length for auto-extracted prompt questions (default `4_000`).
-   * Requests whose auto-extracted question exceeds this limit bypass the cache unless
-   * an explicit `providerOptions.semcache.question` or `resolveContext` is supplied.
+   * Namespace cached entries by exact system prompt text (`role === "system"` messages) so
+   * prompts with different hidden instructions never collide. Defaults to `true`.
+   */
+  scopeBySystemPrompt?: boolean;
+  /**
+   * Maximum Unicode character length for auto-extracted prompt questions (default `4_096`).
+   * Requests whose question exceeds this limit bypass the cache.
    */
   maxQuestionChars?: number;
   /** Optional custom resolver for `(bundleId, bundleVersion, question)` per model call. */
@@ -265,7 +278,30 @@ const STOP_FINISH_REASON: AiSdkFinishReason = {
   raw: undefined,
 };
 
-const DEFAULT_MAX_QUESTION_CHARS = 4_000;
+const DEFAULT_MAX_QUESTION_CHARS = MAX_QUESTION_CHARS;
+
+function callerAbortError(signal: AbortSignal): unknown {
+  return signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
+}
+
+function isEncryptionConfigError(err: SemcacheError): boolean {
+  return err.kind === "invalid_input" && err.detail.toLowerCase().includes("encryption keyring");
+}
+
+function extractSystemPrompts(prompt: ReadonlyArray<AiSdkPromptMessage>): string[] {
+  if (!Array.isArray(prompt)) return [];
+  const out: string[] = [];
+  for (const msg of prompt) {
+    if (!msg || msg.role !== "system") continue;
+    if (typeof msg.content === "string") {
+      if (msg.content.length > 0) out.push(msg.content);
+    } else if (Array.isArray(msg.content)) {
+      const serialized = canonicalJson(msg.content);
+      if (serialized.length > 0) out.push(serialized);
+    }
+  }
+  return out;
+}
 
 function nowMs(): number {
   return typeof globalThis.performance?.now === "function"
@@ -316,47 +352,54 @@ async function shortSha256Hex(input: string): Promise<string> {
 }
 
 /**
- * Extracts the latest user text message from a Vercel AI SDK prompt array.
- * Returns `undefined` when the prompt contains tool-loop messages, multimodal-only user parts,
- * or empty user text.
+ * Extracts the single-turn user text message from a Vercel AI SDK prompt array.
+ * Returns `undefined` for multi-turn chats (>1 user turn or any assistant turn),
+ * tool-loop messages, multimodal user parts, or empty user text.
  */
 export function extractQuestionFromPrompt(
   prompt: ReadonlyArray<AiSdkPromptMessage>,
 ): string | undefined {
   if (!Array.isArray(prompt) || prompt.length === 0) return undefined;
 
+  let singleUserMsg: AiSdkPromptMessage | undefined;
+  let userCount = 0;
+
   for (const msg of prompt) {
-    if (msg.role === "tool") return undefined;
-    if (msg.role === "assistant" && Array.isArray(msg.content)) {
-      for (const part of msg.content) {
-        if (part.type === "tool-call" || part.type === "tool-result") {
-          return undefined;
-        }
+    if (!msg) continue;
+    if (msg.role === "tool" || msg.role === "assistant") {
+      return undefined;
+    }
+    if (msg.role === "user") {
+      userCount++;
+      if (userCount > 1) {
+        return undefined;
       }
+      singleUserMsg = msg;
     }
   }
 
-  for (let i = prompt.length - 1; i >= 0; i--) {
-    const msg = prompt[i];
-    if (!msg || msg.role !== "user") continue;
-    if (typeof msg.content === "string") {
-      const trimmed = msg.content.trim();
-      return trimmed.length > 0 ? trimmed : undefined;
-    }
-    if (Array.isArray(msg.content)) {
-      const textParts: string[] = [];
-      for (const part of msg.content) {
-        if (part.type !== "text") {
-          // Non-text user parts (files, images) cannot be safely keyed by text alone.
-          return undefined;
-        }
-        if (typeof part.text === "string" && part.text.trim().length > 0) {
-          textParts.push(part.text.trim());
+  if (!singleUserMsg) return undefined;
+
+  if (typeof singleUserMsg.content === "string") {
+    const cleaned = sanitizeQuestion(singleUserMsg.content).trim();
+    return cleaned.length > 0 ? cleaned : undefined;
+  }
+  if (Array.isArray(singleUserMsg.content)) {
+    const textParts: string[] = [];
+    for (const part of singleUserMsg.content) {
+      if (part.type !== "text") {
+        // Non-text user parts (files, images) cannot be safely keyed by text alone.
+        return undefined;
+      }
+      if (typeof part.text === "string") {
+        const cleaned = sanitizeQuestion(part.text).trim();
+        if (cleaned.length > 0) {
+          textParts.push(cleaned);
         }
       }
-      const joined = textParts.join("\n").trim();
-      return joined.length > 0 ? joined : undefined;
     }
+    const joined = textParts.join("\n").trim();
+    return joined.length > 0 ? joined : undefined;
   }
 
   return undefined;
@@ -412,6 +455,9 @@ function extractCacheableGenerateText(result: AiSdkGenerateResult): {
   }
   const texts: string[] = [];
   for (const part of result.content) {
+    if (part.type === "reasoning" || part.type === "reasoning-file") {
+      continue;
+    }
     if (part.type !== "text") {
       return { skippedReason: `non_text_part:${part.type}` };
     }
@@ -459,9 +505,11 @@ interface EffectiveCallContext {
   bundleId: string;
   bundleVersion: string;
   question: string;
+  autoExtracted: boolean;
   mode: CacheMode;
   expireInSeconds?: number;
   expireAt?: Date | string;
+  ttlError?: SemcacheError;
   consistent?: boolean;
 }
 
@@ -484,11 +532,18 @@ export function semcacheMiddleware<TSpec extends SemcacheMiddlewareSpecVersion =
     options.bundleVersion ??
     (options.cache instanceof BundleHandle ? options.cache.bundleVersion : undefined);
   const defaultMode = validateCacheMode(options.mode ?? cacheHandle.mode);
+  if (options.expireInSeconds !== undefined) {
+    validateTtl(options.expireInSeconds, undefined);
+  }
+  if (options.lookupTimeoutMs !== undefined) {
+    validatePositiveTimeoutMs("lookupTimeoutMs", options.lookupTimeoutMs);
+  }
   const defaultExpireInSeconds = options.expireInSeconds ?? cacheHandle.defaultExpireInSeconds;
   const onObserve = options.onObserve ?? cacheHandle.onObserve;
   const waitUntil = options.waitUntil ?? cacheHandle.waitUntil;
   const lookupTimeoutMs = options.lookupTimeoutMs ?? cacheHandle.defaultGetTimeoutMs;
   const maxQuestionChars = options.maxQuestionChars ?? DEFAULT_MAX_QUESTION_CHARS;
+  const scopeBySystemPrompt = options.scopeBySystemPrompt ?? true;
   const specVersion = (options.specificationVersion ?? "v4") as TSpec;
 
   async function resolveEffectiveContext(
@@ -512,15 +567,19 @@ export function semcacheMiddleware<TSpec extends SemcacheMiddlewareSpecVersion =
     }
 
     let question = resolved?.question ?? providerOpts?.question;
+    let autoExtracted = false;
     if (question === undefined) {
+      autoExtracted = true;
       const extracted = extractQuestionFromPrompt(params.prompt);
-      if (!extracted || extracted.length > maxQuestionChars) {
+      if (!extracted || unicodeLength(extracted) > maxQuestionChars) {
         return undefined;
       }
       question = extracted;
     } else {
-      question = question.trim();
-      if (question.length === 0) return undefined;
+      question = sanitizeQuestion(question).trim();
+      if (question.length === 0 || unicodeLength(question) > MAX_QUESTION_CHARS) {
+        return undefined;
+      }
     }
 
     const baseVersion =
@@ -533,9 +592,22 @@ export function semcacheMiddleware<TSpec extends SemcacheMiddlewareSpecVersion =
     if (options.scopeByModel) {
       suffixParts.push(`model=${model.provider}/${model.modelId}`);
     }
+    if (scopeBySystemPrompt) {
+      const systemPrompts = extractSystemPrompts(params.prompt);
+      if (systemPrompts.length > 0) {
+        const sysHash = await shortSha256Hex(canonicalJson(systemPrompts));
+        suffixParts.push(`sys=${sysHash}`);
+      }
+    }
     if (params.responseFormat?.type === "json") {
       const formatHash = await shortSha256Hex(canonicalJson(params.responseFormat));
       suffixParts.push(`json=${formatHash}`);
+    }
+    if (Array.isArray(params.tools) && params.tools.length > 0) {
+      const toolsHash = await shortSha256Hex(
+        canonicalJson({ tools: params.tools, toolChoice: params.toolChoice ?? null }),
+      );
+      suffixParts.push(`tools=${toolsHash}`);
     }
 
     const bundleVersion =
@@ -547,15 +619,27 @@ export function semcacheMiddleware<TSpec extends SemcacheMiddlewareSpecVersion =
       expireAt !== undefined
         ? undefined
         : (resolved?.expireInSeconds ?? providerOpts?.expireInSeconds ?? defaultExpireInSeconds);
-    validateTtl(expireInSeconds, expireAt);
+
+    let ttlError: SemcacheError | undefined;
+    try {
+      validateTtl(expireInSeconds, expireAt);
+    } catch (err) {
+      if (mode === "observe") {
+        ttlError = toSemcacheError(err);
+      } else {
+        throw err;
+      }
+    }
 
     return {
       bundleId,
       bundleVersion,
       question,
+      autoExtracted,
       mode,
       expireInSeconds,
       expireAt,
+      ttlError,
       consistent: resolved?.consistent ?? providerOpts?.consistent ?? options.consistent,
     };
   }
@@ -601,6 +685,9 @@ export function semcacheMiddleware<TSpec extends SemcacheMiddlewareSpecVersion =
     answer: string,
     signal?: AbortSignal,
   ): Promise<{ stored: boolean; etag?: string; revision?: number; storeError?: SemcacheError }> {
+    if (ctx.ttlError) {
+      return { stored: false, storeError: ctx.ttlError };
+    }
     try {
       const setRes = await cacheHandle.set(
         {
@@ -611,7 +698,7 @@ export function semcacheMiddleware<TSpec extends SemcacheMiddlewareSpecVersion =
           expireInSeconds: ctx.expireInSeconds,
           expireAt: ctx.expireAt,
         },
-        { signal },
+        { timeoutMs: lookupTimeoutMs, retry: false, signal },
       );
       return {
         stored: setRes.stored,
@@ -630,37 +717,38 @@ export function semcacheMiddleware<TSpec extends SemcacheMiddlewareSpecVersion =
     ctx: EffectiveCallContext;
     lookupPromise: ReturnType<typeof runShadowLookup>;
     liveText?: string;
+    skippedReason?: string;
     signal?: AbortSignal;
   }): Promise<void> {
     const lookup = await params.lookupPromise;
-    if (params.liveText === undefined) {
-      return;
-    }
+    const liveAnswer = params.liveText ?? "";
 
     if (!lookup.ok) {
-      await safeInvoke(onObserve, {
+      const event: ObserveEvent = {
         cacheId: cacheHandle.cacheId,
         bundleId: params.ctx.bundleId,
         bundleVersion: params.ctx.bundleVersion,
         question: params.ctx.question,
         hit: false,
-        liveAnswer: params.liveText,
+        liveAnswer,
         stored: false,
         degraded: true,
         lookupLatencyMs: lookup.latencyMs,
         degradeError: lookup.error,
-      });
+      };
+      if (params.skippedReason !== undefined) event.skippedReason = params.skippedReason;
+      await safeInvoke(onObserve, event);
       return;
     }
 
     if (lookup.candidate) {
-      await safeInvoke(onObserve, {
+      const event: ObserveEvent = {
         cacheId: cacheHandle.cacheId,
         bundleId: params.ctx.bundleId,
         bundleVersion: params.ctx.bundleVersion,
         question: params.ctx.question,
         hit: true,
-        liveAnswer: params.liveText,
+        liveAnswer,
         cachedAnswer: lookup.candidate.answer,
         matchedQuestion: lookup.candidate.question,
         matchedBy: lookup.candidate.matchedBy,
@@ -670,7 +758,26 @@ export function semcacheMiddleware<TSpec extends SemcacheMiddlewareSpecVersion =
         stored: false,
         degraded: false,
         lookupLatencyMs: lookup.latencyMs,
-      });
+      };
+      if (params.skippedReason !== undefined) event.skippedReason = params.skippedReason;
+      await safeInvoke(onObserve, event);
+      return;
+    }
+
+    if (params.liveText === undefined) {
+      const event: ObserveEvent = {
+        cacheId: cacheHandle.cacheId,
+        bundleId: params.ctx.bundleId,
+        bundleVersion: params.ctx.bundleVersion,
+        question: params.ctx.question,
+        hit: false,
+        liveAnswer: "",
+        stored: false,
+        degraded: false,
+        lookupLatencyMs: lookup.latencyMs,
+      };
+      if (params.skippedReason !== undefined) event.skippedReason = params.skippedReason;
+      await safeInvoke(onObserve, event);
       return;
     }
 
@@ -734,6 +841,7 @@ export function semcacheMiddleware<TSpec extends SemcacheMiddlewareSpecVersion =
             ctx,
             lookupPromise,
             liveText: extracted.text,
+            skippedReason: extracted.skippedReason,
             signal: params.abortSignal,
           }),
         );
@@ -743,6 +851,7 @@ export function semcacheMiddleware<TSpec extends SemcacheMiddlewareSpecVersion =
       const started = nowMs();
       let degraded = false;
       let degradeError: SemcacheError | undefined;
+      let lookupSkippedReason: string | undefined;
       let lookupLatencyMs: number | undefined;
 
       try {
@@ -792,22 +901,29 @@ export function semcacheMiddleware<TSpec extends SemcacheMiddlewareSpecVersion =
         }
       } catch (err) {
         lookupLatencyMs = Math.max(0, Math.round(nowMs() - started));
-        if (
-          !(err instanceof SemcacheError) ||
-          !err.isDegradable() ||
-          params.abortSignal?.aborted
-        ) {
-          throw err;
+        if (params.abortSignal?.aborted) {
+          throw callerAbortError(params.abortSignal);
         }
-        degraded = true;
-        degradeError = err;
+        if (
+          err instanceof SemcacheError &&
+          ctx.autoExtracted &&
+          err.kind === "invalid_input" &&
+          !isEncryptionConfigError(err)
+        ) {
+          lookupSkippedReason = "invalid_lookup_key";
+        } else if (!(err instanceof SemcacheError) || !err.isDegradable()) {
+          throw err;
+        } else {
+          degraded = true;
+          degradeError = err;
+        }
       }
 
       const result = await doGenerate();
       const extracted = extractCacheableGenerateText(result);
 
       await scheduleOrAwait(async () => {
-        if (degraded || extracted.text === undefined) {
+        if (degraded || lookupSkippedReason !== undefined || extracted.text === undefined) {
           await safeInvoke(options.onMiss, {
             cacheId: cacheHandle.cacheId,
             bundleId: ctx.bundleId,
@@ -816,7 +932,7 @@ export function semcacheMiddleware<TSpec extends SemcacheMiddlewareSpecVersion =
             answer: extracted.text,
             stored: false,
             degraded,
-            skippedReason: extracted.skippedReason,
+            skippedReason: lookupSkippedReason ?? extracted.skippedReason,
             lookupLatencyMs,
             degradeError,
             operation: "generate",
@@ -862,6 +978,7 @@ export function semcacheMiddleware<TSpec extends SemcacheMiddlewareSpecVersion =
       let shadowLookupPromise: ReturnType<typeof runShadowLookup> | undefined;
       let degraded = false;
       let degradeError: SemcacheError | undefined;
+      let lookupSkippedReason: string | undefined;
       let lookupLatencyMs: number | undefined;
 
       if (ctx.mode === "observe") {
@@ -914,15 +1031,22 @@ export function semcacheMiddleware<TSpec extends SemcacheMiddlewareSpecVersion =
           }
         } catch (err) {
           lookupLatencyMs = Math.max(0, Math.round(nowMs() - started));
-          if (
-            !(err instanceof SemcacheError) ||
-            !err.isDegradable() ||
-            params.abortSignal?.aborted
-          ) {
-            throw err;
+          if (params.abortSignal?.aborted) {
+            throw callerAbortError(params.abortSignal);
           }
-          degraded = true;
-          degradeError = err;
+          if (
+            err instanceof SemcacheError &&
+            ctx.autoExtracted &&
+            err.kind === "invalid_input" &&
+            !isEncryptionConfigError(err)
+          ) {
+            lookupSkippedReason = "invalid_lookup_key";
+          } else if (!(err instanceof SemcacheError) || !err.isDegradable()) {
+            throw err;
+          } else {
+            degraded = true;
+            degradeError = err;
+          }
         }
       }
 
@@ -946,6 +1070,11 @@ export function semcacheMiddleware<TSpec extends SemcacheMiddlewareSpecVersion =
         "text-start",
         "text-delta",
         "text-end",
+        "reasoning",
+        "reasoning-start",
+        "reasoning-delta",
+        "reasoning-end",
+        "reasoning-file",
         "finish",
         "ping",
         "raw",
@@ -985,6 +1114,7 @@ export function semcacheMiddleware<TSpec extends SemcacheMiddlewareSpecVersion =
                 ctx,
                 lookupPromise: shadowLookupPromise,
                 liveText,
+                skippedReason,
                 signal: params.abortSignal,
               }),
             );
@@ -992,7 +1122,7 @@ export function semcacheMiddleware<TSpec extends SemcacheMiddlewareSpecVersion =
           }
 
           await scheduleOrAwait(async () => {
-            if (degraded || liveText === undefined) {
+            if (degraded || lookupSkippedReason !== undefined || liveText === undefined) {
               await safeInvoke(options.onMiss, {
                 cacheId: cacheHandle.cacheId,
                 bundleId: ctx.bundleId,
@@ -1001,7 +1131,7 @@ export function semcacheMiddleware<TSpec extends SemcacheMiddlewareSpecVersion =
                 answer: liveText,
                 stored: false,
                 degraded,
-                skippedReason,
+                skippedReason: lookupSkippedReason ?? skippedReason,
                 lookupLatencyMs,
                 degradeError,
                 operation: "stream",

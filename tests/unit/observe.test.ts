@@ -257,4 +257,34 @@ describe("@semcache/sdk observe-only (shadow) mode", () => {
       client.cache(CACHE_ID, { mode: "invalid" as unknown as "active" }),
     ).toThrow(/mode must be "active" or "observe"/);
   });
+
+  it("should preserve live answer in observe mode when produced answer has invalid TTL", async () => {
+    const { fetchImpl } = createMemoryFetch();
+    const events: ObserveEvent[] = [];
+    const client = new SemcacheClient({
+      endpoint: "http://localhost:8080",
+      apiKey: "semc_test",
+      fetch: fetchImpl,
+    });
+    const bundle = client
+      .cache(CACHE_ID, {
+        mode: "observe",
+        onObserve: (ev) => {
+          events.push(ev);
+        },
+      })
+      .bundle("docs", "v1");
+
+    const out = await bundle.getOrSet("Q?", async () => ({
+      answer: "live-answer-preserved",
+      expireInSeconds: 0,
+    }));
+    expect(out.answer).toBe("live-answer-preserved");
+    if (!out.hit) {
+      expect(out.stored).toBe(false);
+      expect(out.storeError?.kind).toBe("invalid_input");
+    }
+    expect(events).toHaveLength(1);
+    expect(events[0]!.storeError?.kind).toBe("invalid_input");
+  });
 });

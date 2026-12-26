@@ -131,8 +131,9 @@ console.log(text, { cached: providerMetadata?.semcache?.hit === true });
 
 `semcacheMiddleware` automatically:
 - Streams misses through in real time and replays cached `streamText` hits via native `ReadableStream`.
-- Isolates structured JSON outputs (`responseFormat.type === "json"`) from plain text on the same bundle version.
-- Skips caching tool calls, non-`stop` finish reasons, multimodal prompts without explicit `question`, and cancelled streams.
+- Targets single-turn Q&A by default: multi-turn chats (>1 user turn or any assistant turn) bypass the cache unless an explicit `question` or `resolveContext` is supplied.
+- Scopes cached entries by exact system prompt text (disable with `scopeBySystemPrompt: false`), tool definitions, and structured JSON outputs (`responseFormat.type === "json"`).
+- Skips caching tool calls, non-`stop` finish reasons, multimodal prompts without explicit `question`, and cancelled streams (while caching text answers alongside reasoning parts).
 - Fails open on transient lookup errors (`5xx`, `429`, timeouts) and never breaks live responses in `"observe"` mode.
 
 ## TTL & Caching Control
@@ -255,7 +256,7 @@ const multiRegionClient = new SemcacheClient({
 All API and transport failures throw `SemcacheError` with structured metadata (`kind`, `status`, `detail`, `fields`, `requestId`, `retryAfterMs`, `region`, `endpoint`) plus `isRetryable()` and `isDegradable()` helpers.
 
 During `getOrSet`:
-- Transient lookup failures (`unavailable`, `rate_limited`, `deadline_exceeded` when not aborted by the caller) degrade cleanly to your `produce` callback, returning `{ hit: false, degraded: true, stored: false, answer, degradeError }`.
+- Transient lookup failures (`unavailable`, `rate_limited`, `deadline_exceeded`, `internal` when not aborted by the caller) degrade cleanly to your `produce` callback, returning `{ hit: false, degraded: true, stored: false, answer, degradeError }`.
 - Non-degradable errors (`unauthorized`, `forbidden`, `wrong_region`, `invalid_input`) and caller `AbortSignal` cancellations propagate immediately.
 - Best-effort `set` failures after producing an answer return your produced answer with `{ stored: false, storeError }`.
 

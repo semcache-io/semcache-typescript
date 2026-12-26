@@ -59,6 +59,13 @@ export function validateEndpoint(endpoint: string): string {
 
 const REGION_SLUG_RE = /^[a-z][a-z0-9-]*[a-z0-9]$/;
 const TRUSTED_REGION_APEXES = ["api.semcache.io", "api.staging.semcache.io"] as const;
+const LOOPBACK_IPV4_RE = /^127\.(?:\d{1,3}\.){2}\d{1,3}$/;
+
+export const DEFAULT_USER_AGENT = "@semcache/sdk/0.4.0";
+
+function isBrowserRuntime(): boolean {
+  return typeof globalThis === "object" && "window" in globalThis && "document" in globalThis;
+}
 
 function isValidRegionSlug(slug: string): boolean {
   return slug.length >= 2 && slug.length <= 32 && REGION_SLUG_RE.test(slug) && !slug.includes("--");
@@ -66,7 +73,11 @@ function isValidRegionSlug(slug: string): boolean {
 
 function isLoopbackHost(hostname: string): boolean {
   const lower = hostname.toLowerCase();
-  return lower === "localhost" || lower === "127.0.0.1" || lower === "::1" || lower === "[::1]";
+  if (lower === "localhost" || lower === "::1" || lower === "[::1]") return true;
+  if (LOOPBACK_IPV4_RE.test(lower)) {
+    return lower.split(".").every((octet) => Number(octet) <= 255);
+  }
+  return false;
 }
 
 function trustedRegionApex(hostname: string): string | null {
@@ -284,6 +295,7 @@ export async function requestJson<T>(params: {
   baseUrl: string;
   configuredBaseUrl?: string;
   apiKey?: string;
+  userAgent?: string;
   method: "GET" | "POST";
   path: string;
   body?: Record<string, unknown>;
@@ -296,6 +308,13 @@ export async function requestJson<T>(params: {
   onRegionRedirect?: (resolvedBaseUrl: string) => void;
   onRegionRedirectRejected?: () => void;
 }): Promise<T> {
+  if (!Number.isFinite(params.timeoutMs) || params.timeoutMs <= 0) {
+    throw new SemcacheError({
+      kind: "invalid_input",
+      status: 400,
+      detail: "timeoutMs must be a finite number > 0",
+    });
+  }
   const configuredBaseUrl = params.configuredBaseUrl ?? params.baseUrl;
   let activeBaseUrl = params.baseUrl;
   let followedRegionRedirect = false;
@@ -321,7 +340,7 @@ export async function requestJson<T>(params: {
       });
     }
 
-    const timeoutSignal = AbortSignal.timeout(remaining);
+    const timeoutSignal = AbortSignal.timeout(Math.max(1, Math.ceil(remaining)));
     const combinedSignal = params.signal
       ? AbortSignal.any([params.signal, timeoutSignal])
       : timeoutSignal;
@@ -329,6 +348,9 @@ export async function requestJson<T>(params: {
     const headers: Record<string, string> = {
       accept: "application/json",
     };
+    if (!isBrowserRuntime()) {
+      headers["user-agent"] = params.userAgent ?? DEFAULT_USER_AGENT;
+    }
     if (params.method === "POST") {
       headers["content-type"] = "application/json";
     }
@@ -438,6 +460,7 @@ export async function getJson<T>(params: {
   baseUrl: string;
   configuredBaseUrl?: string;
   apiKey?: string;
+  userAgent?: string;
   path: string;
   retryable: boolean;
   timeoutMs: number;
@@ -452,6 +475,7 @@ export async function postJson<T>(params: {
   baseUrl: string;
   configuredBaseUrl?: string;
   apiKey?: string;
+  userAgent?: string;
   path: string;
   body: Record<string, unknown>;
   retryable: boolean;

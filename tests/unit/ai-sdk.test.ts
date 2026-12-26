@@ -576,5 +576,260 @@ describe("@semcache/sdk/ai-sdk Vercel AI SDK middleware", () => {
         { role: "user", content: [{ type: "text", text: "  What is the SLA?  " }] },
       ]),
     ).toBe("What is the SLA?");
+
+    // SDK-01: Multi-turn chats (>1 user turn or any assistant turn) bypass extraction completely
+    expect(
+      extractQuestionFromPrompt([
+        { role: "user", content: [{ type: "text", text: "First turn" }] },
+        { role: "assistant", content: [{ type: "text", text: "Reply" }] },
+        { role: "user", content: [{ type: "text", text: "Follow up" }] },
+      ]),
+    ).toBeUndefined();
+    expect(
+      extractQuestionFromPrompt([
+        { role: "user", content: [{ type: "text", text: "Turn 1" }] },
+        { role: "user", content: [{ type: "text", text: "Turn 2" }] },
+      ]),
+    ).toBeUndefined();
+  });
+
+  it("should scope by exact system prompt by default, support scopeBySystemPrompt=false, bypass multi-turn chats, and scope tools", async () => {
+    const { client, ops } = createInMemorySemcache();
+    const bundle = client.cache(CACHE_ID).bundle("policy", "v1");
+    const { model, generateCalls } = createFakeModel();
+
+    const wrapped = wrapLanguageModel({
+      model,
+      middleware: semcacheMiddleware({ cache: bundle }),
+    });
+
+    // Different system prompts produce distinct bundleVersion hashes and never collide
+    const a = await generateText({
+      model: wrapped,
+      system: "Answer concisely in French.",
+      prompt: "What is the deductible?",
+    });
+    const b = await generateText({
+      model: wrapped,
+      system: "Answer concisely in German.",
+      prompt: "What is the deductible?",
+    });
+    expect(a.text).toBe("Live answer #1");
+    expect(b.text).toBe("Live answer #2");
+    expect(generateCalls).toEqual([1, 2]);
+
+    // Same exact system prompt hits the cached bucket
+    const a2 = await generateText({
+      model: wrapped,
+      system: "Answer concisely in French.",
+      prompt: "How much is the deductible?",
+    });
+    expect(a2.text).toBe("Live answer #1");
+    expect(generateCalls).toEqual([1, 2]);
+
+    const getVersions = ops.filter((o) => o.op === "get").map((o) => String(o.body.bundle_version));
+    expect(getVersions[0]).toMatch(/^v1\|sys=[0-9a-f]{16}$/);
+    expect(getVersions[1]).toMatch(/^v1\|sys=[0-9a-f]{16}$/);
+    expect(getVersions[0]).not.toBe(getVersions[1]);
+
+    // Multi-turn chat bypasses cache completely (zero Semcache ops)
+    const opsBeforeChat = ops.length;
+    const chatRes = await generateText({
+      model: wrapped,
+      messages: [
+        { role: "user", content: "What is the deductible?" },
+        { role: "assistant", content: "$500" },
+        { role: "user", content: "And for floods?" },
+      ],
+    });
+    expect(chatRes.text).toBe("Live answer #3");
+    expect(ops.length).toBe(opsBeforeChat);
+
+    // scopeBySystemPrompt: false shares bucket across different system prompts
+    const unscopedWrapped = wrapLanguageModel({
+      model,
+      middleware: semcacheMiddleware({
+        cache: client.cache(CACHE_ID).bundle("shared-sys", "v1"),
+        scopeBySystemPrompt: false,
+      }),
+    });
+    await generateText({ model: unscopedWrapped, system: "Style A", prompt: "Q?" });
+    const hitShared = await generateText({ model: unscopedWrapped, system: "Style B", prompt: "Q?" });
+    expect(hitShared.text).toBe("Live answer #4");
+    expect(generateCalls).toEqual([1, 2, 3, 4]);
+
+    // Non-empty tools array scopes bundleVersion by tools hash
+    const opsBeforeTools = ops.length;
+    await wrapped.doGenerate({
+      prompt: [{ role: "user", content: [{ type: "text", text: "Tool question?" }] }],
+      tools: [{ type: "function", name: "lookup_order", inputSchema: { type: "object" } }],
+    });
+    const toolGet = ops.slice(opsBeforeTools).find((o) => o.op === "get");
+    expect(String(toolGet?.body.bundle_version)).toMatch(/^v1\|tools=[0-9a-f]{16}$/);
+  });
+
+  it("should allow reasoning parts in generate and stream, emit onObserve on skipped outputs, enforce TTL precedence, validate static options, and rethrow AbortError", async () => {
+    const { client, ops } = createInMemorySemcache();
+    const cache = client.cache(CACHE_ID, { defaultExpireInSeconds: 60 });
+
+    // SDK-21: Invalid static expireInSeconds / lookupTimeoutMs fail fast at construction
+    expect(() =>
+      semcacheMiddleware({ cache, mode: "observe", expireInSeconds: 0 }),
+    ).toThrow(/expireInSeconds/);
+    expect(() =>
+      semcacheMiddleware({ cache, lookupTimeoutMs: -5 }),
+    ).toThrow(/lookupTimeoutMs/);
+
+    // SDK-22: TTL precedence is request > middleware > cache handle
+    const { model: ttlModel } = createFakeModel();
+    const ttlWrapped = wrapLanguageModel({
+      model: ttlModel,
+      middleware: semcacheMiddleware({
+        cache: cache.bundle("ttl-test", "v1"),
+        expireInSeconds: 3600,
+      }),
+    });
+    await generateText({ model: ttlWrapped, prompt: "Use middleware TTL?" });
+    expect(ops.filter((o) => o.op === "set").at(-1)?.body.expire_in_seconds).toBe(3600);
+
+    await generateText({
+      model: ttlWrapped,
+      prompt: "Use request TTL?",
+      providerOptions: { semcache: { bundleId: "ttl-req", expireInSeconds: 90 } },
+    });
+    expect(ops.filter((o) => o.op === "set").at(-1)?.body.expire_in_seconds).toBe(90);
+
+    // SDK-21: Per-request invalid TTL in observe mode must NOT fail the live call
+    const observedInvalidTtl: ObserveEvent[] = [];
+    const obsWrapped = wrapLanguageModel({
+      model: ttlModel,
+      middleware: semcacheMiddleware({
+        cache: cache.bundle("obs-ttl", "v1"),
+        mode: "observe",
+        onObserve: (ev) => {
+          observedInvalidTtl.push(ev);
+        },
+      }),
+    });
+    const liveRes = await generateText({
+      model: obsWrapped,
+      prompt: "Bad per-request TTL?",
+      providerOptions: { semcache: { expireInSeconds: 0 } },
+    });
+    expect(liveRes.text).toMatch(/^Live answer/);
+    expect(observedInvalidTtl).toHaveLength(1);
+    expect(observedInvalidTtl[0]!.storeError?.kind).toBe("invalid_input");
+
+    // SDK-12: Reasoning parts in generate + stream still cache text; skipped observe emits onObserve with skippedReason
+    const { model: reasoningModel, generateCalls: rGen, streamCalls: rStr } = createFakeModel({
+      generateImpl: async (_call, idx) => ({
+        content: [
+          { type: "reasoning", text: "internal chain of thought" },
+          { type: "text", text: `Reasoned answer #${idx}` },
+        ],
+        finishReason: { unified: "stop", raw: "stop" },
+        usage: {
+          inputTokens: { total: 20, noCache: 20, cacheRead: 0, cacheWrite: 0 },
+          outputTokens: { total: 10, text: 5, reasoning: 5 },
+        },
+        warnings: [],
+      }),
+      streamImpl: async (_call, idx) => ({
+        stream: new ReadableStream<LanguageModelV4StreamPart>({
+          start(controller) {
+            controller.enqueue({ type: "stream-start", warnings: [] });
+            controller.enqueue({ type: "reasoning-start", id: "r-1" });
+            controller.enqueue({ type: "reasoning-delta", id: "r-1", delta: "thinking..." });
+            controller.enqueue({ type: "reasoning-end", id: "r-1" });
+            controller.enqueue({ type: "text-start", id: "t-1" });
+            controller.enqueue({ type: "text-delta", id: "t-1", delta: `Streamed reasoned #${idx}` });
+            controller.enqueue({ type: "text-end", id: "t-1" });
+            controller.enqueue({
+              type: "finish",
+              finishReason: { unified: "stop", raw: "stop" },
+              usage: {
+                inputTokens: { total: 20, noCache: 20, cacheRead: 0, cacheWrite: 0 },
+                outputTokens: { total: 10, text: 5, reasoning: 5 },
+              },
+            });
+            controller.close();
+          },
+        }),
+      }),
+    });
+
+    const rWrapped = wrapLanguageModel({
+      model: reasoningModel,
+      middleware: semcacheMiddleware({ cache: cache.bundle("reasoning-gen", "v1") }),
+    });
+    expect((await generateText({ model: rWrapped, prompt: "Solve X" })).text).toBe("Reasoned answer #1");
+    expect((await generateText({ model: rWrapped, prompt: "Solve X again" })).text).toBe("Reasoned answer #1");
+    expect(rGen).toEqual([1]);
+
+    const rStreamWrapped = wrapLanguageModel({
+      model: reasoningModel,
+      middleware: semcacheMiddleware({ cache: cache.bundle("reasoning-stream", "v1") }),
+    });
+    expect(await streamText({ model: rStreamWrapped, prompt: "Stream X" }).text).toBe("Streamed reasoned #1");
+    expect(await streamText({ model: rStreamWrapped, prompt: "Stream X again" }).text).toBe("Streamed reasoned #1");
+    expect(rStr).toEqual([1]);
+
+    // Observe mode with non-stop finish reason STILL invokes onObserve with skippedReason
+    const skippedObs: ObserveEvent[] = [];
+    const { model: truncModel } = createFakeModel({
+      generateImpl: async () => ({
+        content: [{ type: "text", text: "cut off" }],
+        finishReason: { unified: "length", raw: "length" },
+        usage: {
+          inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 },
+          outputTokens: { total: 10, text: 10, reasoning: 0 },
+        },
+        warnings: [],
+      }),
+    });
+    const truncWrapped = wrapLanguageModel({
+      model: truncModel,
+      middleware: semcacheMiddleware({
+        cache: cache.bundle("obs-skip", "v1"),
+        mode: "observe",
+        onObserve: (ev) => {
+          skippedObs.push(ev);
+        },
+      }),
+    });
+    await generateText({ model: truncWrapped, prompt: "Truncate me" });
+    expect(skippedObs).toHaveLength(1);
+    expect(skippedObs[0]!.skippedReason).toBe("finish_reason:length");
+    expect(skippedObs[0]!.stored).toBe(false);
+
+    // SDK-26: Caller abort during lookup rethrows AbortError (not SemcacheError deadline_exceeded)
+    const slowClient = new SemcacheClient({
+      endpoint: "http://localhost:8080",
+      fetch: async (_input, init) =>
+        await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError"));
+          });
+        }),
+    });
+    const abortWrapped = wrapLanguageModel({
+      model: ttlModel,
+      middleware: semcacheMiddleware({ cache: slowClient.cache(CACHE_ID).bundle("abort-test", "v1") }),
+    });
+
+    const ac1 = new AbortController();
+    setTimeout(() => ac1.abort(), 15);
+    await expect(
+      generateText({ model: abortWrapped, prompt: "Abort gen", abortSignal: ac1.signal }),
+    ).rejects.toMatchObject({ name: "AbortError" });
+
+    const ac2 = new AbortController();
+    setTimeout(() => ac2.abort(), 15);
+    await expect(
+      abortWrapped.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Abort stream" }] }],
+        abortSignal: ac2.signal,
+      }),
+    ).rejects.toMatchObject({ name: "AbortError" });
   });
 });

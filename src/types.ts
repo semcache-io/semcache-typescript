@@ -6,6 +6,28 @@ export const DEFAULT_BUNDLE_VERSION = "default";
 /** Default global Semcache API base URL (`https://api.semcache.io`). */
 export const DEFAULT_ENDPOINT = "https://api.semcache.io";
 
+/** Maximum Unicode scalar value (code point) count accepted for a question by Semcache. */
+export const MAX_QUESTION_CHARS = 4_096;
+
+const DISALLOWED_CONTROL_CHARS_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g;
+
+/**
+ * Removes invisible Unicode control characters (`Cc`) while keeping `\n`, `\r`, and `\t`,
+ * matching server-side normalization so encryption AAD and wire payloads stay aligned.
+ */
+export function sanitizeQuestion(raw: string): string {
+  return raw.replace(DISALLOWED_CONTROL_CHARS_RE, "");
+}
+
+/** Counts Unicode scalar values (code points), matching Rust/Python/Go character counts. */
+export function unicodeLength(raw: string): number {
+  let count = 0;
+  for (const _ of raw) {
+    count++;
+  }
+  return count;
+}
+
 export type ErrorKind =
   | "invalid_input"
   | "unauthorized"
@@ -29,6 +51,7 @@ const DEGRADABLE_KINDS: ReadonlySet<ErrorKind> = new Set<ErrorKind>([
   "unavailable",
   "rate_limited",
   "deadline_exceeded",
+  "internal",
 ]);
 
 export interface FieldError {
@@ -63,13 +86,20 @@ export interface ClientOptions {
   followRegionRedirects?: boolean;
   /** Optional `fetch` override for testing or custom transports. */
   fetch?: typeof globalThis.fetch;
+  /** Optional `User-Agent` header sent in non-browser runtimes (defaults to `@semcache/sdk/<version>`). */
+  userAgent?: string;
 }
 
 export interface CallOptions {
   signal?: AbortSignal;
   timeoutMs?: number;
-  /** Optional keyring override for this call (takes precedence over client default keyring). */
-  keyring?: Keyring;
+  /**
+   * Optional keyring override for this call (takes precedence over client/cache default keyring).
+   * Pass `null` to explicitly disable encryption for a plaintext cache when a default keyring is configured.
+   */
+  keyring?: Keyring | null;
+  /** Set `false` to disable automatic retries for this call (defaults to `true` for retryable operations). */
+  retry?: boolean;
 }
 
 export type CacheMode = "active" | "observe";
@@ -98,6 +128,8 @@ export interface ObserveEvent {
   degraded: boolean;
   /** Shadow lookup duration in milliseconds. */
   lookupLatencyMs?: number;
+  /** Reason caching/storing was skipped (for example, non-stop finish reason or blank output). */
+  skippedReason?: string;
   degradeError?: SemcacheError;
   storeError?: SemcacheError;
 }
@@ -105,8 +137,11 @@ export interface ObserveEvent {
 export type OnObserveCallback = (event: ObserveEvent) => void | Promise<void>;
 
 export interface CacheOptions {
-  /** Optional keyring override for this cache handle. */
-  keyring?: Keyring;
+  /**
+   * Optional keyring override for this cache handle.
+   * Pass `null` to explicitly disable client-level encryption for a plaintext cache.
+   */
+  keyring?: Keyring | null;
   /** Default relative TTL in seconds applied by `set` and `getOrSet` when no explicit TTL is provided. */
   defaultExpireInSeconds?: number;
   /**
@@ -159,6 +194,8 @@ export interface GetResponse {
   encrypted: boolean;
   candidates: Candidate[];
   reason?: NoCandidatesReason;
+  /** Count of encrypted candidates skipped because they could not be decrypted with the active keyring. */
+  undecryptableCount?: number;
 }
 
 export interface SetRequest {
@@ -258,6 +295,8 @@ export interface ListEntriesResponse {
   encrypted: boolean;
   items: EntryRecord[];
   nextCursor?: string;
+  /** Count of encrypted entries whose answer could not be decrypted with the active keyring. */
+  undecryptableCount?: number;
 }
 
 export interface ListBundlesRequest {
@@ -296,6 +335,8 @@ export interface DiffResponse {
   from: DiffSide;
   to: DiffSide;
   answerChanged?: boolean;
+  /** Count of diff sides whose encrypted candidate could not be decrypted with the active keyring. */
+  undecryptableCount?: number;
 }
 
 export interface ProducedAnswer {

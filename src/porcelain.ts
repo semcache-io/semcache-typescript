@@ -1,7 +1,10 @@
 import type { Keyring } from "./crypto.js";
 import {
   DEFAULT_BUNDLE_VERSION,
+  MAX_QUESTION_CHARS,
   SemcacheError,
+  sanitizeQuestion,
+  unicodeLength,
   type BundleDiffOptions,
   type BundleGetOptions,
   type BundleGetOrSetOptions,
@@ -134,16 +137,17 @@ export async function runDeleteBundles(
 ): Promise<DeleteBundlesResult[]> {
   validateNonEmptyString("cacheId", cacheId);
   const limit = validateConcurrency(opts?.concurrency);
-  if (bundleIds.length === 0) return [];
+  const uniqueIds = Array.from(new Set(bundleIds));
+  if (uniqueIds.length === 0) return [];
 
-  const results: DeleteBundlesResult[] = new Array(bundleIds.length);
+  const results: DeleteBundlesResult[] = new Array(uniqueIds.length);
   let nextIdx = 0;
 
   const worker = async (): Promise<void> => {
     while (true) {
       const idx = nextIdx++;
-      if (idx >= bundleIds.length) return;
-      const bundleId = bundleIds[idx]!;
+      if (idx >= uniqueIds.length) return;
+      const bundleId = uniqueIds[idx]!;
       try {
         const res = await client.deleteBundle(cacheId, bundleId, {
           signal: opts?.signal,
@@ -166,7 +170,7 @@ export async function runDeleteBundles(
     }
   };
 
-  const workers = Array.from({ length: Math.min(limit, bundleIds.length) }, () => worker());
+  const workers = Array.from({ length: Math.min(limit, uniqueIds.length) }, () => worker());
   await Promise.all(workers);
   return results;
 }
@@ -217,6 +221,37 @@ export async function runGetOrSet(params: {
   const mode = validateCacheMode(opts?.mode);
   const signal = combineSignals(req.signal, opts?.signal);
   const lookupTimeoutMs = opts?.timeoutMs ?? client.defaultGetTimeoutMs;
+  const sanitizedQuestion = sanitizeQuestion(req.question);
+
+  if (unicodeLength(sanitizedQuestion) > MAX_QUESTION_CHARS) {
+    const produced = await produce();
+    if (mode === "observe") {
+      const effectiveVersion = req.bundleVersion ?? DEFAULT_BUNDLE_VERSION;
+      const event: ObserveEvent = {
+        cacheId,
+        bundleId: req.bundleId,
+        bundleVersion: effectiveVersion,
+        question: sanitizedQuestion,
+        hit: false,
+        liveAnswer: produced.answer,
+        stored: false,
+        degraded: false,
+        skippedReason: "question_too_long",
+      };
+      if (opts?.waitUntil) {
+        opts.waitUntil(safeInvokeOnObserve(opts?.onObserve, event));
+        return { hit: false, degraded: false, answer: produced.answer, stored: false };
+      }
+      await safeInvokeOnObserve(opts?.onObserve, event);
+      return { hit: false, degraded: false, answer: produced.answer, stored: false, observed: event };
+    }
+    return {
+      hit: false,
+      degraded: false,
+      answer: produced.answer,
+      stored: false,
+    };
+  }
 
   if (mode === "observe") {
     const effectiveVersion = req.bundleVersion ?? DEFAULT_BUNDLE_VERSION;
@@ -232,7 +267,7 @@ export async function runGetOrSet(params: {
         {
           bundleId: req.bundleId,
           bundleVersion: req.bundleVersion,
-          question: req.question,
+          question: sanitizedQuestion,
           k: 1,
           consistent: req.consistent,
         },
@@ -264,18 +299,18 @@ export async function runGetOrSet(params: {
       throw err;
     }
 
-    validateTtl(produced.expireInSeconds, produced.expireAt);
-
     const finalizeShadow = async (): Promise<ObserveEvent> => {
       const lookup = await shadowLookupPromise;
       const cacheable = produced.cacheable ?? true;
+      const isBlankAnswer =
+        typeof produced.answer !== "string" || produced.answer.trim().length === 0;
 
       if (!lookup.ok) {
         const event: ObserveEvent = {
           cacheId,
           bundleId: req.bundleId,
           bundleVersion: effectiveVersion,
-          question: req.question,
+          question: sanitizedQuestion,
           hit: false,
           liveAnswer: produced.answer,
           stored: false,
@@ -292,7 +327,7 @@ export async function runGetOrSet(params: {
           cacheId,
           bundleId: req.bundleId,
           bundleVersion: effectiveVersion,
-          question: req.question,
+          question: sanitizedQuestion,
           hit: true,
           liveAnswer: produced.answer,
           cachedAnswer: lookup.candidate.answer,
@@ -314,23 +349,26 @@ export async function runGetOrSet(params: {
       let revision: number | undefined;
       let storeError: SemcacheError | undefined;
 
-      if (cacheable) {
-        const expireInSeconds =
-          produced.expireInSeconds === undefined && produced.expireAt === undefined
-            ? defaultExpireInSeconds
-            : produced.expireInSeconds;
+      if (cacheable && !isBlankAnswer) {
         try {
+          validateTtl(produced.expireInSeconds, produced.expireAt);
+          const expireInSeconds =
+            produced.expireInSeconds === undefined && produced.expireAt === undefined
+              ? defaultExpireInSeconds
+              : produced.expireInSeconds;
           const setRes = await client.set(
             cacheId,
             {
               bundleId: req.bundleId,
               bundleVersion: req.bundleVersion,
-              question: req.question,
+              question: sanitizedQuestion,
               answer: produced.answer,
               expireInSeconds,
               expireAt: produced.expireAt,
             },
             {
+              timeoutMs: lookupTimeoutMs,
+              retry: false,
               signal,
               keyring: opts?.keyring,
             },
@@ -348,13 +386,14 @@ export async function runGetOrSet(params: {
         cacheId,
         bundleId: req.bundleId,
         bundleVersion: effectiveVersion,
-        question: req.question,
+        question: sanitizedQuestion,
         hit: false,
         liveAnswer: produced.answer,
         stored,
         degraded: false,
         lookupLatencyMs: lookup.latencyMs,
       };
+      if (isBlankAnswer && cacheable) event.skippedReason = "empty_text";
       if (etag !== undefined) event.etag = etag;
       if (revision !== undefined) event.revision = revision;
       if (storeError !== undefined) event.storeError = storeError;
@@ -398,7 +437,7 @@ export async function runGetOrSet(params: {
       {
         bundleId: req.bundleId,
         bundleVersion: req.bundleVersion,
-        question: req.question,
+        question: sanitizedQuestion,
         k: 1,
         consistent: req.consistent,
       },
@@ -430,8 +469,6 @@ export async function runGetOrSet(params: {
   }
 
   const produced = await produce();
-  validateTtl(produced.expireInSeconds, produced.expireAt);
-
   const cacheable = produced.cacheable ?? true;
   if (degraded) {
     return {
@@ -442,7 +479,7 @@ export async function runGetOrSet(params: {
       degradeError,
     };
   }
-  if (!cacheable) {
+  if (!cacheable || typeof produced.answer !== "string" || produced.answer.trim().length === 0) {
     return {
       hit: false,
       degraded: false,
@@ -451,43 +488,60 @@ export async function runGetOrSet(params: {
     };
   }
 
-  const expireInSeconds =
-    produced.expireInSeconds === undefined && produced.expireAt === undefined
-      ? defaultExpireInSeconds
-      : produced.expireInSeconds;
-
-  let stored = false;
-  let etag: string | undefined;
-  let revision: number | undefined;
-  let storeError: SemcacheError | undefined;
-
-  try {
-    const setRes = await client.set(
-      cacheId,
-      {
-        bundleId: req.bundleId,
-        bundleVersion: req.bundleVersion,
-        question: req.question,
-        answer: produced.answer,
-        expireInSeconds,
-        expireAt: produced.expireAt,
-      },
-      {
-        signal,
-        keyring: opts?.keyring,
-      },
-    );
-    stored = setRes.stored;
-    etag = setRes.etag;
-    revision = setRes.revision;
-  } catch (err) {
-    if (err instanceof SemcacheError) {
-      stored = false;
-      storeError = err;
-    } else {
-      throw err;
+  const performBestEffortStore = async (): Promise<{
+    stored: boolean;
+    etag?: string;
+    revision?: number;
+    storeError?: SemcacheError;
+  }> => {
+    try {
+      validateTtl(produced.expireInSeconds, produced.expireAt);
+      const expireInSeconds =
+        produced.expireInSeconds === undefined && produced.expireAt === undefined
+          ? defaultExpireInSeconds
+          : produced.expireInSeconds;
+      const setRes = await client.set(
+        cacheId,
+        {
+          bundleId: req.bundleId,
+          bundleVersion: req.bundleVersion,
+          question: sanitizedQuestion,
+          answer: produced.answer,
+          expireInSeconds,
+          expireAt: produced.expireAt,
+        },
+        {
+          timeoutMs: lookupTimeoutMs,
+          retry: false,
+          signal,
+          keyring: opts?.keyring,
+        },
+      );
+      return {
+        stored: setRes.stored,
+        etag: setRes.etag,
+        revision: setRes.revision,
+      };
+    } catch (err) {
+      return {
+        stored: false,
+        storeError: toSemcacheError(err),
+      };
     }
+  };
+
+  if (opts?.waitUntil) {
+    const bg = performBestEffortStore().catch(() => {});
+    opts.waitUntil(bg);
+    return {
+      hit: false,
+      degraded: false,
+      answer: produced.answer,
+      stored: false,
+    };
   }
+
+  const { stored, etag, revision, storeError } = await performBestEffortStore();
 
   const outcome: Extract<GetOrSetOutcome, { hit: false }> = {
     hit: false,
@@ -507,7 +561,7 @@ export async function runGetOrSet(params: {
  */
 export class CacheHandle {
   readonly cacheId: string;
-  readonly keyring?: Keyring;
+  readonly keyring?: Keyring | null;
   readonly defaultExpireInSeconds?: number;
   readonly mode: CacheMode;
   readonly onObserve?: OnObserveCallback;
@@ -532,12 +586,13 @@ export class CacheHandle {
   }
 
   private mergeCallOptions(opts?: CallOptions): CallOptions | undefined {
-    const keyring = opts?.keyring ?? this.keyring;
+    const keyring = opts?.keyring !== undefined ? opts.keyring : this.keyring;
     if (!opts && keyring === undefined) return undefined;
     return {
       signal: opts?.signal,
       timeoutMs: opts?.timeoutMs,
       keyring,
+      retry: opts?.retry,
     };
   }
 
@@ -545,7 +600,8 @@ export class CacheHandle {
     return {
       signal: opts?.signal,
       timeoutMs: opts?.timeoutMs,
-      keyring: opts?.keyring ?? this.keyring,
+      keyring: opts?.keyring !== undefined ? opts.keyring : this.keyring,
+      retry: opts?.retry,
       mode: opts?.mode ?? this.mode,
       onObserve: opts?.onObserve ?? this.onObserve,
       waitUntil: opts?.waitUntil ?? this.waitUntil,

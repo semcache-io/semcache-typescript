@@ -14,7 +14,7 @@ export const MIN_ENVELOPE_LEN = MIN_PAYLOAD_LEN;
 const KEY_LEN = 32;
 
 const encoder = new TextEncoder();
-const decoder = new TextDecoder("utf-8", { fatal: true });
+const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 const KID_PREFIX = encoder.encode("semcache.kid.v1\0");
 const ANSWER_KEY_INFO = encoder.encode("semcache.answer.v1");
@@ -252,6 +252,9 @@ export async function encryptAnswer(
   plaintext: string,
   deterministic?: { salt?: Uint8Array; nonce?: Uint8Array },
 ): Promise<Uint8Array> {
+  if (typeof plaintext !== "string") {
+    throw new TypeError("plaintext answer must be a string");
+  }
   const subtle = globalThis.crypto.subtle;
   const cacheUuidBytes = parseUuidBytes(binding.cacheId);
   const salt =

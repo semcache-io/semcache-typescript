@@ -21,6 +21,8 @@ import {
 } from "./porcelain.js";
 import {
   DEFAULT_BUNDLE_VERSION,
+  SemcacheError,
+  sanitizeQuestion,
   type BundleSummaryRecord,
   type BundleVersionRecord,
   type CacheOptions,
@@ -203,6 +205,43 @@ async function mapCandidate(
   };
 }
 
+function resolveKeyring(
+  override: Keyring | null | undefined,
+  fallback: Keyring | undefined,
+): Keyring | undefined {
+  if (override === null) return undefined;
+  return override ?? fallback;
+}
+
+function checkEncryptionContract(respEncrypted: boolean, hasKeyring: boolean): void {
+  if (respEncrypted && !hasKeyring) {
+    throw new SemcacheError({
+      kind: "invalid_input",
+      status: 400,
+      detail: "cache is encrypted, but no encryption keyring is configured",
+    });
+  }
+  if (!respEncrypted && hasKeyring) {
+    throw new SemcacheError({
+      kind: "invalid_input",
+      status: 400,
+      detail:
+        "encryption keyring is configured, but server returned a plaintext response; pass keyring: null to opt out for plaintext caches",
+    });
+  }
+}
+
+function assertArrayField<T>(value: unknown, field: string): T[] {
+  if (!Array.isArray(value)) {
+    throw new SemcacheError({
+      kind: "internal",
+      status: 500,
+      detail: `malformed server response: expected '${field}' to be an array`,
+    });
+  }
+  return value as T[];
+}
+
 function cachePath(cacheId: string, suffix: string): string {
   validateNonEmptyString("cacheId", cacheId);
   return `/v1/caches/${encodeURIComponent(cacheId)}/${suffix}`;
@@ -213,6 +252,7 @@ const MAX_REGION_CACHE_ENTRIES = 1024;
 export class SemcacheClient implements PlumbingClient {
   private readonly baseUrl: string;
   private readonly apiKey?: string;
+  private readonly userAgent?: string;
   private readonly keyring?: Keyring;
   private readonly callTimeoutMs: number;
   private readonly getTimeoutMs: number;
@@ -224,6 +264,7 @@ export class SemcacheClient implements PlumbingClient {
   constructor(options: ClientOptions = {}) {
     this.baseUrl = resolveEndpoint(options);
     this.apiKey = options.apiKey;
+    this.userAgent = options.userAgent;
     this.keyring = options.keyring;
     this.callTimeoutMs = options.callTimeoutMs ?? 10_000;
     this.getTimeoutMs = options.getTimeoutMs ?? 1_500;
@@ -265,6 +306,7 @@ export class SemcacheClient implements PlumbingClient {
       baseUrl,
       configuredBaseUrl: this.baseUrl,
       apiKey: this.apiKey,
+      userAgent: this.userAgent,
       path,
       body,
       retryable: opts.retryable,
@@ -299,16 +341,18 @@ export class SemcacheClient implements PlumbingClient {
       fetchImpl: this.fetchImpl,
       baseUrl: this.baseUrl,
       apiKey: this.apiKey,
+      userAgent: this.userAgent,
       path: "/v1/regions",
-      retryable: true,
+      retryable: opts?.retry !== false,
       timeoutMs: opts?.timeoutMs ?? this.callTimeoutMs,
       retry: this.retry,
       signal: opts?.signal,
     });
 
+    const regions = assertArrayField<WireRegionInfo>(wire.regions, "regions");
     return {
       globalEndpoint: wire.global_endpoint,
-      regions: wire.regions.map((r) => ({
+      regions: regions.map((r) => ({
         id: r.id,
         label: r.label,
         shortLabel: r.short_label,
@@ -319,24 +363,29 @@ export class SemcacheClient implements PlumbingClient {
   }
 
   async get(cacheId: string, req: GetRequest, opts?: CallOptions): Promise<GetResponse> {
+    const sanitizedQuestion = sanitizeQuestion(req.question);
     const body: Record<string, unknown> = {
       bundle_id: req.bundleId,
-      question: req.question,
+      question: sanitizedQuestion,
     };
     if (req.bundleVersion !== undefined) body.bundle_version = req.bundleVersion;
     if (req.k !== undefined) body.k = req.k;
     if (req.consistent) body.consistent = true;
 
     const wire = await this.postCacheJson<WireGetResponse>(cacheId, "get", body, {
-      retryable: true,
+      retryable: opts?.retry !== false,
       timeoutMs: opts?.timeoutMs ?? this.callTimeoutMs,
       signal: opts?.signal,
     });
 
-    const activeKeyring = opts?.keyring ?? this.keyring;
+    const wireCandidates = assertArrayField<WireCandidate>(wire.candidates, "candidates");
+    const activeKeyring = resolveKeyring(opts?.keyring, this.keyring);
+    checkEncryptionContract(Boolean(wire.encrypted), activeKeyring !== undefined);
+
     const effectiveVersion = req.bundleVersion ?? DEFAULT_BUNDLE_VERSION;
     const candidates: Candidate[] = [];
-    for (const raw of wire.candidates) {
+    let undecryptableCount = 0;
+    for (const raw of wireCandidates) {
       const mapped = await mapCandidate(
         raw,
         wire.encrypted,
@@ -345,24 +394,33 @@ export class SemcacheClient implements PlumbingClient {
         req.bundleId,
         effectiveVersion,
       );
-      if (mapped) candidates.push(mapped);
+      if (mapped) {
+        candidates.push(mapped);
+      } else if (wire.encrypted && activeKeyring) {
+        undecryptableCount++;
+      }
     }
 
-    return {
+    const out: GetResponse = {
       cacheId: wire.cache_id,
       encrypted: wire.encrypted,
       candidates,
       reason: wire.reason ?? undefined,
     };
+    if (undecryptableCount > 0) {
+      out.undecryptableCount = undecryptableCount;
+    }
+    return out;
   }
 
   async set(cacheId: string, req: SetRequest, opts?: CallOptions): Promise<SetResponse> {
     validateNonEmptyString("cacheId", cacheId);
     validateSetRequest(req);
 
+    const sanitizedQuestion = sanitizeQuestion(req.question);
     let answer = req.answer;
     let answerEncrypted: boolean | undefined;
-    const activeKeyring = opts?.keyring ?? this.keyring;
+    const activeKeyring = resolveKeyring(opts?.keyring, this.keyring);
     const effectiveVersion = req.bundleVersion ?? DEFAULT_BUNDLE_VERSION;
     if (activeKeyring) {
       const encryptedPayload = await encryptAnswer(
@@ -371,7 +429,7 @@ export class SemcacheClient implements PlumbingClient {
           cacheId,
           bundleId: req.bundleId,
           bundleVersion: effectiveVersion,
-          question: req.question,
+          question: sanitizedQuestion,
         },
         req.answer,
       );
@@ -381,7 +439,7 @@ export class SemcacheClient implements PlumbingClient {
 
     const body: Record<string, unknown> = {
       bundle_id: req.bundleId,
-      question: req.question,
+      question: sanitizedQuestion,
       answer,
     };
     if (req.bundleVersion !== undefined) body.bundle_version = req.bundleVersion;
@@ -397,7 +455,7 @@ export class SemcacheClient implements PlumbingClient {
     const isConditional =
       req.onlyIfNew === true || req.ifMatch !== undefined || req.ifRevision !== undefined;
     const wire = await this.postCacheJson<WireSetResponse>(cacheId, "set", body, {
-      retryable: !isConditional,
+      retryable: opts?.retry !== false && !isConditional,
       idempotencyKey: globalThis.crypto.randomUUID(),
       timeoutMs: opts?.timeoutMs ?? this.callTimeoutMs,
       signal: opts?.signal,
@@ -414,11 +472,11 @@ export class SemcacheClient implements PlumbingClient {
   async delete(cacheId: string, req: DeleteRequest, opts?: CallOptions): Promise<DeleteResponse> {
     const body: Record<string, unknown> = {
       bundle_id: req.bundleId,
-      question: req.question,
+      question: sanitizeQuestion(req.question),
     };
     if (req.bundleVersion !== undefined) body.bundle_version = req.bundleVersion;
     const wire = await this.postCacheJson<WireDeleteResponse>(cacheId, "delete", body, {
-      retryable: true,
+      retryable: opts?.retry !== false,
       idempotencyKey: globalThis.crypto.randomUUID(),
       timeoutMs: opts?.timeoutMs ?? this.callTimeoutMs,
       signal: opts?.signal,
@@ -468,8 +526,9 @@ export class SemcacheClient implements PlumbingClient {
       signal: opts?.signal,
     });
 
+    const wireItems = assertArrayField<WireVersionRecord>(wire.items, "items");
     return {
-      items: wire.items.map((item) => ({
+      items: wireItems.map((item) => ({
         bundleVersion: item.bundle_version,
         previousVersion: item.previous_version ?? undefined,
         firstSeenAt: item.first_seen_at,
@@ -512,12 +571,20 @@ export class SemcacheClient implements PlumbingClient {
       signal: opts?.signal,
     });
 
-    const activeKeyring = opts?.keyring ?? this.keyring;
+    const wireItems = assertArrayField<WireEntryRecord>(wire.items, "items");
+    const activeKeyring = resolveKeyring(opts?.keyring, this.keyring);
+    const hasAnswer =
+      req.includeAnswers === true || wireItems.some((item) => item.answer !== undefined && item.answer !== null);
+    if (hasAnswer) {
+      checkEncryptionContract(Boolean(wire.encrypted), activeKeyring !== undefined);
+    }
+
     const items: EntryRecord[] = [];
-    for (const raw of wire.items) {
+    let undecryptableCount = 0;
+    for (const raw of wireItems) {
       let answer = raw.answer ?? undefined;
       if (wire.encrypted && activeKeyring && answer !== undefined) {
-        answer = await decryptAnswerB64(
+        const decrypted = await decryptAnswerB64(
           answer,
           activeKeyring,
           cacheId,
@@ -525,6 +592,10 @@ export class SemcacheClient implements PlumbingClient {
           raw.bundle_version,
           raw.question,
         );
+        if (decrypted === undefined) {
+          undecryptableCount++;
+        }
+        answer = decrypted;
       }
       items.push({
         id: raw.id,
@@ -541,12 +612,16 @@ export class SemcacheClient implements PlumbingClient {
       });
     }
 
-    return {
+    const out: ListEntriesResponse = {
       cacheId: wire.cache_id,
       encrypted: wire.encrypted,
       items,
       nextCursor: wire.next_cursor ?? undefined,
     };
+    if (undecryptableCount > 0) {
+      out.undecryptableCount = undecryptableCount;
+    }
+    return out;
   }
 
   iterEntries(
@@ -579,8 +654,9 @@ export class SemcacheClient implements PlumbingClient {
       signal: opts?.signal,
     });
 
+    const wireItems = assertArrayField<WireBundleSummaryRecord>(wire.items, "items");
     return {
-      items: wire.items.map((item) => ({
+      items: wireItems.map((item) => ({
         bundleId: item.bundle_id,
         createdAt: item.created_at,
         versionCount: item.version_count,
@@ -608,31 +684,49 @@ export class SemcacheClient implements PlumbingClient {
       bundle_id: req.bundleId,
       from_version: req.fromVersion,
       to_version: req.toVersion,
-      question: req.question,
+      question: sanitizeQuestion(req.question),
     };
 
     const wire = await this.postCacheJson<WireDiffResponse>(cacheId, "diff", body, {
-      retryable: true,
+      retryable: opts?.retry !== false,
       timeoutMs: opts?.timeoutMs ?? this.callTimeoutMs,
       signal: opts?.signal,
     });
 
-    const activeKeyring = opts?.keyring ?? this.keyring;
-    const mapSide = async (side: WireDiffSide, ver: string): Promise<DiffSide> => ({
-      bundleVersion: side.bundle_version,
-      candidate: side.candidate
-        ? await mapCandidate(
-            side.candidate,
-            wire.encrypted,
-            activeKeyring,
-            cacheId,
-            req.bundleId,
-            ver,
-          )
-        : undefined,
-      answerDigest: side.answer_digest ?? undefined,
-      reason: side.reason ?? undefined,
-    });
+    if (!wire.from || !wire.to) {
+      throw new SemcacheError({
+        kind: "internal",
+        status: 500,
+        detail: "malformed server response: missing 'from' or 'to' diff side",
+      });
+    }
+
+    const activeKeyring = resolveKeyring(opts?.keyring, this.keyring);
+    checkEncryptionContract(Boolean(wire.encrypted), activeKeyring !== undefined);
+
+    let undecryptableCount = 0;
+    const mapSide = async (side: WireDiffSide, ver: string): Promise<DiffSide> => {
+      let candidate: Candidate | undefined;
+      if (side.candidate) {
+        candidate = await mapCandidate(
+          side.candidate,
+          wire.encrypted,
+          activeKeyring,
+          cacheId,
+          req.bundleId,
+          ver,
+        );
+        if (!candidate && wire.encrypted && activeKeyring) {
+          undecryptableCount++;
+        }
+      }
+      return {
+        bundleVersion: side.bundle_version,
+        candidate,
+        answerDigest: side.answer_digest ?? undefined,
+        reason: side.reason ?? undefined,
+      };
+    };
 
     const from = await mapSide(wire.from, req.fromVersion);
     const to = await mapSide(wire.to, req.toVersion);
@@ -645,7 +739,7 @@ export class SemcacheClient implements PlumbingClient {
           : undefined;
     }
 
-    return {
+    const out: DiffResponse = {
       cacheId: wire.cache_id,
       encrypted: wire.encrypted,
       question: wire.question,
@@ -653,6 +747,10 @@ export class SemcacheClient implements PlumbingClient {
       to,
       answerChanged,
     };
+    if (undecryptableCount > 0) {
+      out.undecryptableCount = undecryptableCount;
+    }
+    return out;
   }
 
   async getOrSet(

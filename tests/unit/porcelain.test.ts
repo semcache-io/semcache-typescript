@@ -592,14 +592,18 @@ describe("@semcache/sdk porcelain handles and getOrSet", () => {
     });
     expect(setCalls).toBe(beforeUncacheable);
 
-    // 6. Miss where produce returns mutually exclusive expireInSeconds + expireAt throws invalid_input
-    await expect(
-      bundle.getOrSet("Q?", async () => ({
-        answer: "bad-ttl",
-        expireInSeconds: 10,
-        expireAt: "2028-01-01T00:00:00Z",
-      })),
-    ).rejects.toMatchObject({ kind: "invalid_input", status: 400 });
+    // 6. Miss where produce returns mutually exclusive expireInSeconds + expireAt preserves answer and surfaces storeError (SDK-05)
+    const badTtlOut = await bundle.getOrSet("Q?", async () => ({
+      answer: "bad-ttl",
+      expireInSeconds: 10,
+      expireAt: "2028-01-01T00:00:00Z",
+    }));
+    expect(badTtlOut.hit).toBe(false);
+    if (!badTtlOut.hit) {
+      expect(badTtlOut.answer).toBe("bad-ttl");
+      expect(badTtlOut.stored).toBe(false);
+      expect(badTtlOut.storeError).toMatchObject({ kind: "invalid_input", status: 400 });
+    }
 
     // 7. Degradable errors (503, 429, timeout) surface degradeError and skip set
     for (const [degradeMode, expectedKind] of [
@@ -725,5 +729,112 @@ describe("@semcache/sdk porcelain handles and getOrSet", () => {
     expect(storedCipher).not.toBe("inherited-secret");
     const got = await bundle.get("Q?");
     expect(got.candidates[0]?.answer).toBe("inherited-secret");
+  });
+
+  it("should deduplicate deleteBundles, skip >4096-char questions and blank answers, degrade on 500/bad-200, bound best-effort set without retries, and honor active-mode waitUntil", async () => {
+    const deletedOrder: string[] = [];
+    let getMode: "miss" | "500" | "bad_200" | "encrypted_no_key" = "miss";
+    let setMode: "ok" | "503" = "ok";
+    let getCalls = 0;
+    let setCalls = 0;
+
+    const client = new SemcacheClient({
+      endpoint: "http://localhost:8080",
+      callTimeoutMs: 5_000,
+      getTimeoutMs: 120,
+      retry: { maxAttempts: 3, initialBackoffMs: 5, maxBackoffMs: 10 },
+      fetch: async (input, init) => {
+        const op = String(input).split("/").pop()!;
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        if (op === "delete-bundle") {
+          deletedOrder.push(String(body.bundle_id));
+          return jsonResp({ cache_id: CID_A, deleted: true });
+        }
+        if (op === "get") {
+          getCalls++;
+          if (getMode === "500") return problemResp({ kind: "internal", detail: "boom" }, 500);
+          if (getMode === "bad_200") return jsonResp({});
+          if (getMode === "encrypted_no_key") {
+            return jsonResp({ cache_id: CID_A, encrypted: true, candidates: [] });
+          }
+          return jsonResp({ cache_id: CID_A, encrypted: false, candidates: [], reason: "no_entries" });
+        }
+        setCalls++;
+        if (setMode === "503") return problemResp({ kind: "unavailable", detail: "busy" }, 503);
+        return jsonResp({ cache_id: CID_A, stored: true, etag: "e1", revision: 1 });
+      },
+    });
+
+    // SDK-23: deduplicate bundleIds preserving order
+    const delRes = await client.deleteBundles(CID_A, ["b2", "b1", "b2", "b3", "b1"]);
+    expect(delRes.map((r) => r.bundleId)).toEqual(["b2", "b1", "b3"]);
+    expect(deletedOrder).toHaveLength(3);
+
+    const bundle = client.cache(CID_A).bundle("docs", "v1");
+
+    // SDK-02: >4096 Unicode chars skips cache; 4096 emoji code points hits cache
+    const skippedLong = await bundle.getOrSet("a".repeat(4097), async () => ({ answer: "live-long" }));
+    expect(skippedLong.answer).toBe("live-long");
+    expect(getCalls).toBe(0);
+
+    const emojiRes = await bundle.getOrSet("😀".repeat(4096), async () => ({ answer: "stored-emoji" }));
+    expect(emojiRes.hit).toBe(false);
+    expect(getCalls).toBe(1);
+    expect(setCalls).toBe(1);
+
+    // SDK-10: blank answer skips /set
+    const beforeBlank = setCalls;
+    const blankRes = await bundle.getOrSet("blank?", async () => ({ answer: "   \n\t " }));
+    expect(blankRes.hit).toBe(false);
+    if (!blankRes.hit) {
+      expect(blankRes.stored).toBe(false);
+      expect(blankRes.storeError).toBeUndefined();
+    }
+    expect(setCalls).toBe(beforeBlank);
+
+    // SDK-04: 500 and malformed 200 degrade cleanly
+    for (const m of ["500", "bad_200"] as const) {
+      getMode = m;
+      const deg = await bundle.getOrSet("degrade?", async () => ({ answer: `fallback-${m}` }));
+      expect(deg.hit).toBe(false);
+      if (!deg.hit) {
+        expect(deg.degraded).toBe(true);
+        expect(deg.degradeError?.kind).toBe("internal");
+      }
+    }
+
+    // SDK-03: encrypted cache without keyring fails fast without calling produce
+    getMode = "encrypted_no_key";
+    let produced = false;
+    await expect(
+      bundle.getOrSet("secret?", async () => {
+        produced = true;
+        return { answer: "never" };
+      }),
+    ).rejects.toMatchObject({ kind: "invalid_input", status: 400 });
+    expect(produced).toBe(false);
+
+    // SDK-14: best-effort /set on 503 does NOT retry, and active-mode waitUntil defers write
+    getMode = "miss";
+    setMode = "503";
+    const beforeNoRetry = setCalls;
+    const out503 = await bundle.getOrSet("no-retry?", async () => ({ answer: "fast" }));
+    expect(setCalls).toBe(beforeNoRetry + 1);
+    if (!out503.hit) {
+      expect(out503.storeError?.kind).toBe("unavailable");
+    }
+
+    setMode = "ok";
+    const bg: Promise<unknown>[] = [];
+    const beforeBg = setCalls;
+    const bgOut = await bundle.getOrSet(
+      "bg?",
+      async () => ({ answer: "immediate" }),
+      { waitUntil: (p) => bg.push(p) },
+    );
+    expect(bgOut.answer).toBe("immediate");
+    expect(bg).toHaveLength(1);
+    await Promise.all(bg);
+    expect(setCalls).toBe(beforeBg + 1);
   });
 });

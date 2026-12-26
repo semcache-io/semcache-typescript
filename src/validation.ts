@@ -14,6 +14,13 @@ export function validateDefaultExpireInSeconds(seconds: number): number {
   return seconds;
 }
 
+export function validatePositiveTimeoutMs(name: string, ms: number): number {
+  if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0) {
+    throw new Error(`${name} must be a finite number > 0`);
+  }
+  return ms;
+}
+
 export function validateConcurrency(concurrency?: number): number {
   if (concurrency === undefined) return 8;
   if (typeof concurrency !== "number" || !Number.isSafeInteger(concurrency) || concurrency < 1) {
@@ -72,6 +79,14 @@ export function validateTtl(expireInSeconds?: number, expireAt?: Date | string):
 }
 
 export function validateSetRequest(req: SetRequest): void {
+  if (typeof req.answer !== "string") {
+    throw new SemcacheError({
+      kind: "invalid_input",
+      status: 400,
+      detail: "answer must be a string",
+      fields: [{ field: "answer", message: "must be a string" }],
+    });
+  }
   validateTtl(req.expireInSeconds, req.expireAt);
 
   const hasOnlyIfNew = req.onlyIfNew === true;
