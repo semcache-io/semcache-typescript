@@ -636,6 +636,7 @@ export interface PendingVersionSummary {
 
 export interface GoldenLockStatusResponse extends GoldenLockRecord {
   pendingVersions: PendingVersionSummary[];
+  rollbackVersions: PendingVersionSummary[];
 }
 
 export interface GoldenListRequest {

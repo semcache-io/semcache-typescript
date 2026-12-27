@@ -312,6 +312,7 @@ interface WirePendingVersionSummary {
 
 interface WireGoldenStatusResponse extends WireGoldenLockRecord {
   pending_versions?: WirePendingVersionSummary[] | null;
+  rollback_versions?: WirePendingVersionSummary[] | null;
 }
 
 interface WireGoldenListSummary {
@@ -1415,6 +1416,9 @@ export class SemcacheClient implements PlumbingClient {
       ...parseGoldenLockRecord(wire),
       pendingVersions: Array.isArray(wire.pending_versions)
         ? wire.pending_versions.map(parsePendingVersionSummary)
+        : [],
+      rollbackVersions: Array.isArray(wire.rollback_versions)
+        ? wire.rollback_versions.map(parsePendingVersionSummary)
         : [],
     };
   }
