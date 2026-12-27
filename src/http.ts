@@ -266,6 +266,7 @@ async function decodeErrorResponse(resp: Response): Promise<SemcacheError> {
       }
       const region = typeof body.region === "string" ? body.region : undefined;
       const endpoint = typeof body.endpoint === "string" ? body.endpoint : undefined;
+      const code = typeof body.code === "string" ? body.code : undefined;
       return new SemcacheError({
         kind,
         status,
@@ -275,6 +276,7 @@ async function decodeErrorResponse(resp: Response): Promise<SemcacheError> {
         retryAfterMs,
         region,
         endpoint,
+        code,
       });
     } catch {
       // fall through to generic status error

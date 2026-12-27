@@ -8,9 +8,19 @@ import {
   type BundleDiffOptions,
   type BundleGetOptions,
   type BundleGetOrSetOptions,
+  type BundleGoldenApproveOptions,
+  type BundleGoldenCopyVersionOptions,
+  type BundleGoldenFreezeOptions,
+  type BundleGoldenHistoryOptions,
+  type BundleGoldenLockOptions,
+  type BundleGoldenReviewOptions,
+  type BundleGoldenStatusOptions,
+  type BundleGoldenUnlockOptions,
   type BundleListEntriesOptions,
+  type BundleMetadataResponse,
   type BundleSetOptions,
   type BundleSummaryRecord,
+  type BundleUpsertMetadataOptions,
   type BundleVersionRecord,
   type BundleVersionsOptions,
   type CacheMode,
@@ -22,6 +32,8 @@ import {
   type DeleteBundlesResult,
   type DeleteRequest,
   type DeleteResponse,
+  type DeleteVersionRequest,
+  type DeleteVersionResponse,
   type DiffRequest,
   type DiffResponse,
   type EntryRecord,
@@ -30,6 +42,23 @@ import {
   type GetOrSetRequest,
   type GetRequest,
   type GetResponse,
+  type GoldenApproveRequest,
+  type GoldenApproveResponse,
+  type GoldenCopyVersionRequest,
+  type GoldenCopyVersionResponse,
+  type GoldenFreezeRequest,
+  type GoldenFreezeResponse,
+  type GoldenHistoryRequest,
+  type GoldenListRequest,
+  type GoldenLockHistoryRecord,
+  type GoldenLockRecord,
+  type GoldenLockRequest,
+  type GoldenLockStatusResponse,
+  type GoldenLockStatusSummary,
+  type GoldenReviewRequest,
+  type GoldenReviewResponse,
+  type GoldenStatusRequest,
+  type GoldenUnlockRequest,
   type ListBundlesRequest,
   type ListEntriesRequest,
   type ListEntriesResponse,
@@ -39,6 +68,7 @@ import {
   type ProducedAnswer,
   type SetRequest,
   type SetResponse,
+  type UpsertBundleMetadataRequest,
   type VersionsRequest,
   type WaitUntilFn,
 } from "./types.js";
@@ -58,6 +88,11 @@ export interface PlumbingClient {
   get(cacheId: string, req: GetRequest, opts?: CallOptions): Promise<GetResponse>;
   set(cacheId: string, req: SetRequest, opts?: CallOptions): Promise<SetResponse>;
   delete(cacheId: string, req: DeleteRequest, opts?: CallOptions): Promise<DeleteResponse>;
+  deleteVersion(
+    cacheId: string,
+    req: DeleteVersionRequest,
+    opts?: CallOptions,
+  ): Promise<DeleteVersionResponse>;
   deleteBundle(cacheId: string, bundleId: string, opts?: CallOptions): Promise<DeleteBundleResponse>;
   diff(cacheId: string, req: DiffRequest, opts?: CallOptions): Promise<DiffResponse>;
   listEntries(
@@ -75,6 +110,61 @@ export interface PlumbingClient {
     req: VersionsRequest,
     opts?: CallOptions,
   ): Promise<Page<BundleVersionRecord>>;
+  upsertBundleMetadata(
+    cacheId: string,
+    req: UpsertBundleMetadataRequest,
+    opts?: CallOptions,
+  ): Promise<BundleMetadataResponse>;
+  goldenLock(
+    cacheId: string,
+    req: GoldenLockRequest,
+    opts?: CallOptions,
+  ): Promise<GoldenLockRecord>;
+  goldenApprove(
+    cacheId: string,
+    req: GoldenApproveRequest,
+    opts?: CallOptions,
+  ): Promise<GoldenApproveResponse>;
+  goldenUnlock(
+    cacheId: string,
+    req: GoldenUnlockRequest,
+    opts?: CallOptions,
+  ): Promise<GoldenLockRecord>;
+  goldenFreeze(
+    cacheId: string,
+    req: GoldenFreezeRequest,
+    opts?: CallOptions,
+  ): Promise<GoldenFreezeResponse>;
+  goldenUnfreeze(
+    cacheId: string,
+    req: GoldenFreezeRequest,
+    opts?: CallOptions,
+  ): Promise<GoldenFreezeResponse>;
+  goldenStatus(
+    cacheId: string,
+    req: GoldenStatusRequest,
+    opts?: CallOptions,
+  ): Promise<GoldenLockStatusResponse>;
+  goldenList(
+    cacheId: string,
+    req?: GoldenListRequest,
+    opts?: CallOptions,
+  ): Promise<Page<GoldenLockStatusSummary>>;
+  goldenReview(
+    cacheId: string,
+    req: GoldenReviewRequest,
+    opts?: CallOptions,
+  ): Promise<GoldenReviewResponse>;
+  goldenHistory(
+    cacheId: string,
+    req: GoldenHistoryRequest,
+    opts?: CallOptions,
+  ): Promise<Page<GoldenLockHistoryRecord>>;
+  goldenCopyVersion(
+    cacheId: string,
+    req: GoldenCopyVersionRequest,
+    opts?: CallOptions,
+  ): Promise<GoldenCopyVersionResponse>;
 }
 
 function abortError(): SemcacheError {
@@ -270,6 +360,7 @@ export async function runGetOrSet(params: {
           question: sanitizedQuestion,
           k: 1,
           consistent: req.consistent,
+          bypassGoldenLock: req.bypassGoldenLock,
         },
         {
           timeoutMs: lookupTimeoutMs,
@@ -365,6 +456,8 @@ export async function runGetOrSet(params: {
               answer: produced.answer,
               expireInSeconds,
               expireAt: produced.expireAt,
+              provenance: produced.provenance,
+              documents: req.documents,
             },
             {
               timeoutMs: lookupTimeoutMs,
@@ -440,6 +533,7 @@ export async function runGetOrSet(params: {
         question: sanitizedQuestion,
         k: 1,
         consistent: req.consistent,
+        bypassGoldenLock: req.bypassGoldenLock,
       },
       {
         timeoutMs: lookupTimeoutMs,
@@ -449,6 +543,55 @@ export async function runGetOrSet(params: {
     );
     const best = res.candidates[0];
     if (best) {
+      const hint = res.stageCandidate;
+      if (hint?.needed && req.stageCandidateProduce) {
+        const hook = req.stageCandidateProduce;
+        const stageBundleId = res.servedBundleId ?? req.bundleId;
+        const stageDocs = req.documents;
+        const prevAnswer = best.answer;
+        const stageTask = (async () => {
+          try {
+            const staged = await hook(hint.canonicalQuestion, prevAnswer);
+            const stageCacheable = staged.cacheable ?? true;
+            if (
+              stageCacheable &&
+              typeof staged.answer === "string" &&
+              staged.answer.trim().length > 0
+            ) {
+              validateTtl(staged.expireInSeconds, staged.expireAt);
+              const expireInSeconds =
+                staged.expireInSeconds === undefined && staged.expireAt === undefined
+                  ? defaultExpireInSeconds
+                  : staged.expireInSeconds;
+              await client.set(
+                cacheId,
+                {
+                  bundleId: stageBundleId,
+                  bundleVersion: hint.bundleVersion,
+                  question: hint.canonicalQuestion,
+                  answer: staged.answer,
+                  onlyIfNew: true,
+                  expireInSeconds,
+                  expireAt: staged.expireAt,
+                  provenance: staged.provenance,
+                  documents: stageDocs,
+                },
+                {
+                  retry: false,
+                  keyring: opts?.keyring,
+                },
+              );
+            }
+          } catch {
+            // Best-effort background staging: swallow 409 golden_locked/version_frozen and transient errors cleanly.
+          }
+        })();
+        if (opts?.waitUntil) {
+          opts.waitUntil(stageTask);
+        } else {
+          void stageTask;
+        }
+      }
       return {
         hit: true,
         degraded: false,
@@ -509,6 +652,8 @@ export async function runGetOrSet(params: {
           answer: produced.answer,
           expireInSeconds,
           expireAt: produced.expireAt,
+          provenance: produced.provenance,
+          documents: req.documents,
         },
         {
           timeoutMs: lookupTimeoutMs,
@@ -642,6 +787,13 @@ export class CacheHandle {
     return this.client.delete(this.cacheId, req, opts);
   }
 
+  deleteVersion(
+    req: DeleteVersionRequest,
+    opts?: CallOptions,
+  ): Promise<DeleteVersionResponse> {
+    return this.client.deleteVersion(this.cacheId, req, opts);
+  }
+
   deleteBundle(bundleId: string, opts?: CallOptions): Promise<DeleteBundleResponse> {
     return this.client.deleteBundle(this.cacheId, bundleId, opts);
   }
@@ -724,6 +876,109 @@ export class CacheHandle {
     );
   }
 
+  upsertBundleMetadata(
+    req: UpsertBundleMetadataRequest,
+    opts?: CallOptions,
+  ): Promise<BundleMetadataResponse> {
+    return this.client.upsertBundleMetadata(this.cacheId, req, opts);
+  }
+
+  goldenLock(req: GoldenLockRequest, opts?: CallOptions): Promise<GoldenLockRecord> {
+    return this.client.goldenLock(this.cacheId, req, opts);
+  }
+
+  goldenApprove(
+    req: GoldenApproveRequest,
+    opts?: CallOptions,
+  ): Promise<GoldenApproveResponse> {
+    return this.client.goldenApprove(this.cacheId, req, opts);
+  }
+
+  goldenUnlock(req: GoldenUnlockRequest, opts?: CallOptions): Promise<GoldenLockRecord> {
+    return this.client.goldenUnlock(this.cacheId, req, opts);
+  }
+
+  goldenFreeze(
+    req: GoldenFreezeRequest,
+    opts?: CallOptions,
+  ): Promise<GoldenFreezeResponse> {
+    return this.client.goldenFreeze(this.cacheId, req, opts);
+  }
+
+  goldenUnfreeze(
+    req: GoldenFreezeRequest,
+    opts?: CallOptions,
+  ): Promise<GoldenFreezeResponse> {
+    return this.client.goldenUnfreeze(this.cacheId, req, opts);
+  }
+
+  goldenStatus(
+    req: GoldenStatusRequest,
+    opts?: CallOptions,
+  ): Promise<GoldenLockStatusResponse> {
+    return this.client.goldenStatus(this.cacheId, req, opts);
+  }
+
+  goldenList(
+    req: GoldenListRequest = {},
+    opts?: CallOptions,
+  ): Promise<Page<GoldenLockStatusSummary>> {
+    return this.client.goldenList(this.cacheId, req, opts);
+  }
+
+  iterGoldenList(
+    req: GoldenListRequest = {},
+    opts?: CallOptions,
+  ): AsyncGenerator<GoldenLockStatusSummary, void, undefined> {
+    return paginate(
+      (cursor) =>
+        this.client.goldenList(
+          this.cacheId,
+          cursor === undefined ? req : { ...req, cursor },
+          opts,
+        ),
+      req.cursor,
+      opts?.signal,
+    );
+  }
+
+  goldenReview(
+    req: GoldenReviewRequest,
+    opts?: CallOptions,
+  ): Promise<GoldenReviewResponse> {
+    return this.client.goldenReview(this.cacheId, req, this.mergeCallOptions(opts));
+  }
+
+  goldenHistory(
+    req: GoldenHistoryRequest,
+    opts?: CallOptions,
+  ): Promise<Page<GoldenLockHistoryRecord>> {
+    return this.client.goldenHistory(this.cacheId, req, opts);
+  }
+
+  iterGoldenHistory(
+    req: GoldenHistoryRequest,
+    opts?: CallOptions,
+  ): AsyncGenerator<GoldenLockHistoryRecord, void, undefined> {
+    return paginate(
+      (cursor) =>
+        this.client.goldenHistory(
+          this.cacheId,
+          cursor === undefined ? req : { ...req, cursor },
+          opts,
+        ),
+      req.cursor,
+      opts?.signal,
+    );
+  }
+
+  goldenCopyVersion(
+    req: GoldenCopyVersionRequest,
+    opts?: CallOptions,
+  ): Promise<GoldenCopyVersionResponse> {
+    return this.client.goldenCopyVersion(this.cacheId, req, opts);
+  }
+
   bundle(bundleId: string, bundleVersion?: string): BundleHandle {
     return new BundleHandle(this, bundleId, bundleVersion);
   }
@@ -762,6 +1017,10 @@ export class BundleHandle {
     return new BundleHandle(this.cache, this.bundleId, nextVersion);
   }
 
+  private resolveRequiredVersion(override?: string): string {
+    return validateNonEmptyString("bundleVersion", override ?? this.bundleVersion ?? "");
+  }
+
   get(question: string, opts?: BundleGetOptions): Promise<GetResponse> {
     return this.cache.get(
       {
@@ -770,6 +1029,7 @@ export class BundleHandle {
         question,
         k: opts?.k,
         consistent: opts?.consistent,
+        bypassGoldenLock: opts?.bypassGoldenLock,
       },
       opts,
     );
@@ -787,6 +1047,8 @@ export class BundleHandle {
         ifRevision: opts?.ifRevision,
         expireInSeconds: opts?.expireInSeconds,
         expireAt: opts?.expireAt,
+        provenance: opts?.provenance,
+        documents: opts?.documents,
       },
       opts,
     );
@@ -803,6 +1065,9 @@ export class BundleHandle {
         bundleVersion: this.bundleVersion,
         question,
         consistent: opts?.consistent,
+        bypassGoldenLock: opts?.bypassGoldenLock,
+        documents: opts?.documents,
+        stageCandidateProduce: opts?.stageCandidateProduce,
         signal: opts?.signal,
       },
       produce,
@@ -816,6 +1081,16 @@ export class BundleHandle {
         bundleId: this.bundleId,
         bundleVersion: this.bundleVersion,
         question,
+      },
+      opts,
+    );
+  }
+
+  deleteVersion(bundleVersion?: string, opts?: CallOptions): Promise<DeleteVersionResponse> {
+    return this.cache.deleteVersion(
+      {
+        bundleId: this.bundleId,
+        bundleVersion: this.resolveRequiredVersion(bundleVersion),
       },
       opts,
     );
@@ -837,6 +1112,7 @@ export class BundleHandle {
         fromVersion,
         toVersion,
         question,
+        consistent: opts?.consistent,
       },
       opts,
     );
@@ -880,6 +1156,7 @@ export class BundleHandle {
         bundleId: this.bundleId,
         limit: opts?.limit,
         cursor: opts?.cursor,
+        consistent: opts?.consistent,
       },
       opts,
     );
@@ -891,6 +1168,157 @@ export class BundleHandle {
         bundleId: this.bundleId,
         limit: opts?.limit,
         cursor: opts?.cursor,
+        consistent: opts?.consistent,
+      },
+      opts,
+    );
+  }
+
+  upsertMetadata(opts: BundleUpsertMetadataOptions): Promise<BundleMetadataResponse> {
+    return this.cache.upsertBundleMetadata(
+      {
+        bundleId: this.bundleId,
+        title: opts.title,
+        description: opts.description,
+        tags: opts.tags,
+        ownerTeam: opts.ownerTeam,
+        bundleVersion: opts.bundleVersion ?? this.bundleVersion,
+        versionLabel: opts.versionLabel,
+        changeNote: opts.changeNote,
+        documents: opts.documents,
+      },
+      opts,
+    );
+  }
+
+  goldenLock(opts?: BundleGoldenLockOptions): Promise<GoldenLockRecord> {
+    return this.cache.goldenLock(
+      {
+        bundleId: this.bundleId,
+        bundleVersion: this.resolveRequiredVersion(opts?.bundleVersion),
+        expectedVersionHash: opts?.expectedVersionHash,
+        reason: opts?.reason,
+      },
+      opts,
+    );
+  }
+
+  goldenApprove(opts: BundleGoldenApproveOptions): Promise<GoldenApproveResponse> {
+    return this.cache.goldenApprove(
+      {
+        bundleId: this.bundleId,
+        bundleVersion: this.resolveRequiredVersion(opts.bundleVersion),
+        expectedVersionHash: opts.expectedVersionHash,
+        expectedGoldenVersion: opts.expectedGoldenVersion,
+        expectedLockRevision: opts.expectedLockRevision,
+        allowMissingKeys: opts.allowMissingKeys,
+        reason: opts.reason,
+      },
+      opts,
+    );
+  }
+
+  goldenUnlock(opts?: BundleGoldenUnlockOptions): Promise<GoldenLockRecord> {
+    return this.cache.goldenUnlock(
+      {
+        bundleId: this.bundleId,
+        expectedGoldenVersion: opts?.expectedGoldenVersion,
+        expectedLockRevision: opts?.expectedLockRevision,
+        reason: opts?.reason,
+      },
+      opts,
+    );
+  }
+
+  goldenFreeze(opts?: BundleGoldenFreezeOptions): Promise<GoldenFreezeResponse> {
+    return this.cache.goldenFreeze(
+      {
+        bundleId: this.bundleId,
+        bundleVersion: this.resolveRequiredVersion(opts?.bundleVersion),
+        reason: opts?.reason,
+      },
+      opts,
+    );
+  }
+
+  goldenUnfreeze(opts?: BundleGoldenFreezeOptions): Promise<GoldenFreezeResponse> {
+    return this.cache.goldenUnfreeze(
+      {
+        bundleId: this.bundleId,
+        bundleVersion: this.resolveRequiredVersion(opts?.bundleVersion),
+        reason: opts?.reason,
+      },
+      opts,
+    );
+  }
+
+  goldenStatus(opts?: BundleGoldenStatusOptions): Promise<GoldenLockStatusResponse> {
+    return this.cache.goldenStatus(
+      {
+        bundleId: this.bundleId,
+        consistent: opts?.consistent,
+      },
+      opts,
+    );
+  }
+
+  goldenReview(
+    candidateVersion: string,
+    opts?: BundleGoldenReviewOptions,
+  ): Promise<GoldenReviewResponse> {
+    return this.cache.goldenReview(
+      {
+        bundleId: this.bundleId,
+        candidateVersion,
+        statusFilter: opts?.statusFilter,
+        match: opts?.match,
+        includeAnswers: opts?.includeAnswers,
+        limit: opts?.limit,
+        cursor: opts?.cursor,
+        consistent: opts?.consistent,
+      },
+      opts,
+    );
+  }
+
+  goldenHistory(opts?: BundleGoldenHistoryOptions): Promise<Page<GoldenLockHistoryRecord>> {
+    return this.cache.goldenHistory(
+      {
+        bundleId: this.bundleId,
+        limit: opts?.limit,
+        cursor: opts?.cursor,
+        consistent: opts?.consistent,
+      },
+      opts,
+    );
+  }
+
+  iterGoldenHistory(
+    opts?: BundleGoldenHistoryOptions,
+  ): AsyncGenerator<GoldenLockHistoryRecord, void, undefined> {
+    return this.cache.iterGoldenHistory(
+      {
+        bundleId: this.bundleId,
+        limit: opts?.limit,
+        cursor: opts?.cursor,
+        consistent: opts?.consistent,
+      },
+      opts,
+    );
+  }
+
+  goldenCopyVersion(
+    fromVersion: string,
+    toVersion: string,
+    opts?: BundleGoldenCopyVersionOptions,
+  ): Promise<GoldenCopyVersionResponse> {
+    return this.cache.goldenCopyVersion(
+      {
+        bundleId: this.bundleId,
+        fromVersion,
+        toVersion,
+        questions: opts?.questions,
+        overwrite: opts?.overwrite,
       },
       opts,
     );

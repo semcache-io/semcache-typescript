@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -5,6 +6,7 @@ import { describe, expect, it } from "vitest";
 import {
   Keyring,
   bundleVersion,
+  bundleVersionFromManifest,
   decodeBase64,
   decryptAnswer,
   decryptEnvelope,
@@ -13,6 +15,7 @@ import {
   encryptAnswer,
   encryptEnvelope,
 } from "../../src/crypto.js";
+import { bundleVersionFromManifest as bundleVersionFromManifestIndex } from "../../src/index.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const VECTORS_PATH = resolve(HERE, "../../testdata/crypto_v1.json");
@@ -177,6 +180,64 @@ describe("@semcache/sdk crypto", () => {
     const utf8B = await bundleVersion([
       ["合同/a.txt", "α"],
       ["合同/b.txt", "β"],
+    ]);
+    expect(utf8A).toBe(utf8B);
+  });
+
+  it("should compute deterministic order-independent bundleVersionFromManifest hashes matching the wire formula", async () => {
+    expect(bundleVersionFromManifestIndex).toBe(bundleVersionFromManifest);
+
+    const docA = {
+      docId: "  refund-doc  ",
+      filename: "refunds.pdf",
+      hash: "  sha256:aaa111  ",
+    };
+    const docB = {
+      docId: "   ",
+      filename: " addendum.pdf ",
+      hash: "sha256:bbb222",
+    };
+
+    const vAB = await bundleVersionFromManifest([docA, docB]);
+    const vBA = await bundleVersionFromManifest([docB, docA]);
+    expect(vAB).toBe(vBA);
+    expect(vAB).toMatch(/^sha256:[0-9a-f]{64}$/);
+
+    // Verify exact SHA-256 wire formula byte-for-byte
+    const hasher = createHash("sha256");
+    hasher.update("semcache.bundle_manifest_version.v1\0");
+    for (const [key, hash] of [
+      ["addendum.pdf", "sha256:bbb222"],
+      ["refund-doc", "sha256:aaa111"],
+    ] as const) {
+      const keyBytes = Buffer.from(key, "utf8");
+      const hashBytes = Buffer.from(hash, "utf8");
+      const keyLen = Buffer.alloc(8);
+      keyLen.writeBigUInt64BE(BigInt(keyBytes.length));
+      const hashLen = Buffer.alloc(8);
+      hashLen.writeBigUInt64BE(BigInt(hashBytes.length));
+      hasher.update(keyLen);
+      hasher.update(keyBytes);
+      hasher.update(hashLen);
+      hasher.update(hashBytes);
+    }
+    expect(vAB).toBe(`sha256:${hasher.digest("hex")}`);
+
+    // Changing any document hash produces a different manifest version
+    const changed = await bundleVersionFromManifest([
+      { ...docA, hash: "sha256:ccc333" },
+      docB,
+    ]);
+    expect(changed).not.toBe(vAB);
+
+    // Multibyte UTF-8 filenames sort identically regardless of input order
+    const utf8A = await bundleVersionFromManifest([
+      { filename: "合同/条款-b.pdf", hash: "sha256:222" },
+      { filename: "合同/条款-a.pdf", hash: "sha256:111" },
+    ]);
+    const utf8B = await bundleVersionFromManifest([
+      { filename: "合同/条款-a.pdf", hash: "sha256:111" },
+      { filename: "合同/条款-b.pdf", hash: "sha256:222" },
     ]);
     expect(utf8A).toBe(utf8B);
   });

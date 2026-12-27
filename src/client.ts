@@ -23,6 +23,9 @@ import {
   DEFAULT_BUNDLE_VERSION,
   SemcacheError,
   sanitizeQuestion,
+  type Actor,
+  type ActorKind,
+  type BundleMetadataResponse,
   type BundleSummaryRecord,
   type BundleVersionRecord,
   type CacheOptions,
@@ -34,25 +37,61 @@ import {
   type DeleteBundlesResult,
   type DeleteRequest,
   type DeleteResponse,
+  type DeleteVersionRequest,
+  type DeleteVersionResponse,
   type DiffRequest,
   type DiffResponse,
   type DiffSide,
+  type DocumentDiffItem,
+  type DocumentDiffStatus,
+  type DocumentManifestEntry,
+  type EntryProvenance,
   type EntryRecord,
   type GetOrSetOptions,
   type GetOrSetOutcome,
   type GetOrSetRequest,
   type GetRequest,
   type GetResponse,
+  type GoldenApproveRequest,
+  type GoldenApproveResponse,
+  type GoldenCopyVersionRequest,
+  type GoldenCopyVersionResponse,
+  type GoldenFreezeRequest,
+  type GoldenFreezeResponse,
+  type GoldenHistoryRequest,
+  type GoldenListRequest,
+  type GoldenLockAction,
+  type GoldenLockHistoryRecord,
+  type GoldenLockMeta,
+  type GoldenLockRecord,
+  type GoldenLockRequest,
+  type GoldenLockStatusResponse,
+  type GoldenLockStatusSummary,
+  type GoldenReviewItem,
+  type GoldenReviewRequest,
+  type GoldenReviewResponse,
+  type GoldenReviewSide,
+  type GoldenReviewStatus,
+  type GoldenStatusRequest,
+  type GoldenUnlockRequest,
   type ListBundlesRequest,
   type ListEntriesRequest,
   type ListEntriesResponse,
   type MatchedBy,
   type NoCandidatesReason,
   type Page,
+  type PendingVersionSummary,
   type ProducedAnswer,
   type RegionsResponse,
   type SetRequest,
   type SetResponse,
+  type SourceCitation,
+  type StageCandidateHint,
+  type TextDiffGranularity,
+  type TextDiffOp,
+  type TextDiffPayload,
+  type TrustStatus,
+  type UpsertBundleMetadataRequest,
   type VersionsRequest,
 } from "./types.js";
 import { validateNonEmptyString, validateSetRequest } from "./validation.js";
@@ -70,6 +109,51 @@ interface WireRegionsResponse {
   regions: WireRegionInfo[];
 }
 
+interface WireActor {
+  kind: ActorKind;
+  id?: string | null;
+  label?: string | null;
+}
+
+interface WireSourceCitation {
+  doc: string;
+  section?: string | null;
+  page?: string | null;
+}
+
+interface WireEntryProvenance {
+  agent?: string | null;
+  model?: string | null;
+  prompt_version?: string | null;
+  citations?: WireSourceCitation[] | null;
+  trace_id?: string | null;
+  custom?: unknown;
+}
+
+interface WireDocumentManifestEntry {
+  doc_id?: string | null;
+  title?: string | null;
+  filename: string;
+  hash: string;
+  size_bytes: number;
+  description?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+  mime_type?: string | null;
+  source_url?: string | null;
+}
+
+interface WireGoldenLockMeta {
+  golden_version: string;
+  bypassed: boolean;
+}
+
+interface WireStageCandidateHint {
+  bundle_version: string;
+  canonical_question: string;
+  needed: boolean;
+}
+
 interface WireCandidate {
   question: string;
   answer: string;
@@ -77,11 +161,17 @@ interface WireCandidate {
   revision?: number;
   probability: number;
   matched_by: MatchedBy;
+  trust_status?: TrustStatus | null;
+  provenance?: WireEntryProvenance | null;
 }
 
 interface WireGetResponse {
   cache_id: string;
   encrypted: boolean;
+  served_bundle_version?: string | null;
+  served_bundle_id?: string | null;
+  golden_lock?: WireGoldenLockMeta | null;
+  stage_candidate?: WireStageCandidateHint | null;
   candidates: WireCandidate[];
   reason?: NoCandidatesReason | null;
 }
@@ -102,6 +192,13 @@ interface WireVersionRecord {
   bundle_version: string;
   previous_version?: string | null;
   first_seen_at: string;
+  version_label?: string | null;
+  change_note?: string | null;
+  frozen_for_review?: boolean | null;
+  is_golden?: boolean | null;
+  entry_count?: number | null;
+  version_hash?: string | null;
+  documents?: WireDocumentManifestEntry[] | null;
 }
 
 interface WireVersionsPage {
@@ -137,6 +234,13 @@ interface WireEntryRecord {
   created_at: string;
   updated_at: string;
   expires_at?: string | null;
+  trust_status?: TrustStatus | null;
+  verified_at?: string | null;
+  verified_by?: WireActor | null;
+  verification_reason?: string | null;
+  provenance?: WireEntryProvenance | null;
+  hits_30d?: number | null;
+  pending_v2_update?: boolean | null;
 }
 
 interface WireListEntriesResponse {
@@ -151,11 +255,278 @@ interface WireBundleSummaryRecord {
   created_at: string;
   version_count: number;
   entry_count: number;
+  title?: string | null;
+  description?: string | null;
+  owner_team?: string | null;
+  tags?: string[] | null;
+  golden_version?: string | null;
+  pending_version_count?: number | null;
+  verified_entry_count?: number | null;
+  documents?: WireDocumentManifestEntry[] | null;
 }
 
 interface WireBundlesPage {
   items: WireBundleSummaryRecord[];
   next_cursor?: string | null;
+}
+
+interface WireBundleMetadataResponse {
+  cache_id: string;
+  bundle_id: string;
+  bundle_version?: string | null;
+  updated: boolean;
+}
+
+interface WireGoldenLockRecord {
+  cache_id: string;
+  bundle_id: string;
+  locked: boolean;
+  golden_version?: string | null;
+  version_hash?: string | null;
+  lock_revision: number;
+  entry_count: number;
+  locked_at?: string | null;
+  locked_by?: WireActor | null;
+  reason?: string | null;
+}
+
+interface WireGoldenFreezeResponse {
+  cache_id: string;
+  bundle_id: string;
+  bundle_version: string;
+  frozen_for_review: boolean;
+  version_hash: string;
+  entry_count: number;
+  frozen_at?: string | null;
+}
+
+interface WirePendingVersionSummary {
+  bundle_version: string;
+  version_label?: string | null;
+  change_note?: string | null;
+  entry_count: number;
+  first_seen_at: string;
+  frozen_for_review: boolean;
+  version_hash: string;
+}
+
+interface WireGoldenStatusResponse extends WireGoldenLockRecord {
+  pending_versions?: WirePendingVersionSummary[] | null;
+}
+
+interface WireGoldenListSummary {
+  bundle_id: string;
+  title?: string | null;
+  golden_version: string;
+  lock_revision: number;
+  entry_count: number;
+  locked_at: string;
+  pending_version_count: number;
+  newest_pending_version?: WirePendingVersionSummary | null;
+}
+
+interface WireGoldenListPage {
+  items: WireGoldenListSummary[];
+  next_cursor?: string | null;
+}
+
+interface WireGoldenHistoryRecord {
+  id: string;
+  action: GoldenLockAction;
+  from_version?: string | null;
+  to_version?: string | null;
+  version_hash?: string | null;
+  lock_revision: number;
+  actor?: WireActor | null;
+  reason?: string | null;
+  created_at: string;
+}
+
+interface WireGoldenHistoryPage {
+  items: WireGoldenHistoryRecord[];
+  next_cursor?: string | null;
+}
+
+interface WireGoldenCopyVersionResponse {
+  cache_id: string;
+  bundle_id: string;
+  from_version: string;
+  to_version: string;
+  copied_count: number;
+  skipped_count: number;
+  to_version_hash: string;
+}
+
+interface WireGoldenApproveResponse extends WireGoldenLockRecord {
+  previous_golden_version: string;
+  action: GoldenLockAction;
+  missing_keys_count: number;
+}
+
+interface WireTextDiffPayload {
+  changed: boolean;
+  granularity: TextDiffGranularity;
+  segments: Array<{ op: TextDiffOp; text: string }>;
+  inserted_chars: number;
+  deleted_chars: number;
+}
+
+interface WireGoldenReviewSide {
+  answer?: string | null;
+  answer_digest: string;
+  answer_bytes: number;
+  etag: string;
+  revision: number;
+  trust_status?: TrustStatus | null;
+  updated_at: string;
+}
+
+interface WireGoldenReviewItem {
+  question: string;
+  status: GoldenReviewStatus;
+  golden?: WireGoldenReviewSide | null;
+  candidate?: WireGoldenReviewSide | null;
+  text_diff?: WireTextDiffPayload | null;
+}
+
+interface WireDocumentDiffItem {
+  doc_key: string;
+  status: DocumentDiffStatus;
+  from?: WireDocumentManifestEntry | null;
+  to?: WireDocumentManifestEntry | null;
+}
+
+interface WireGoldenReviewSummary {
+  golden_version: string;
+  golden_version_hash: string;
+  candidate_version: string;
+  candidate_version_hash: string;
+  candidate_frozen_for_review: boolean;
+  golden_entry_count: number;
+  candidate_entry_count: number;
+  unchanged_count: number;
+  changed_count: number;
+  missing_in_candidate_count: number;
+  added_in_candidate_count: number;
+  ready_to_approve: boolean;
+}
+
+interface WireGoldenReviewResponse {
+  cache_id: string;
+  encrypted: boolean;
+  bundle_id: string;
+  summary: WireGoldenReviewSummary;
+  document_diffs?: WireDocumentDiffItem[] | null;
+  items: WireGoldenReviewItem[];
+  next_cursor?: string | null;
+}
+
+function parseActor(raw?: WireActor | null): Actor | undefined {
+  if (!raw || typeof raw !== "object" || typeof raw.kind !== "string") return undefined;
+  const out: Actor = { kind: raw.kind };
+  if (typeof raw.id === "string") out.id = raw.id;
+  if (typeof raw.label === "string") out.label = raw.label;
+  return out;
+}
+
+function serializeDocumentManifest(doc: DocumentManifestEntry): Record<string, unknown> {
+  const out: Record<string, unknown> = {
+    filename: doc.filename,
+    hash: doc.hash,
+    size_bytes: doc.sizeBytes,
+  };
+  if (doc.docId !== undefined) out.doc_id = doc.docId;
+  if (doc.title !== undefined) out.title = doc.title;
+  if (doc.description !== undefined) out.description = doc.description;
+  if (doc.createdAt !== undefined) out.created_at = doc.createdAt;
+  if (doc.updatedAt !== undefined) out.updated_at = doc.updatedAt;
+  if (doc.mimeType !== undefined) out.mime_type = doc.mimeType;
+  if (doc.sourceUrl !== undefined) out.source_url = doc.sourceUrl;
+  return out;
+}
+
+function parseDocumentManifest(raw: WireDocumentManifestEntry): DocumentManifestEntry {
+  const out: DocumentManifestEntry = {
+    filename: raw.filename,
+    hash: raw.hash,
+    sizeBytes: raw.size_bytes,
+  };
+  if (raw.doc_id != null) out.docId = raw.doc_id;
+  if (raw.title != null) out.title = raw.title;
+  if (raw.description != null) out.description = raw.description;
+  if (raw.created_at != null) out.createdAt = raw.created_at;
+  if (raw.updated_at != null) out.updatedAt = raw.updated_at;
+  if (raw.mime_type != null) out.mimeType = raw.mime_type;
+  if (raw.source_url != null) out.sourceUrl = raw.source_url;
+  return out;
+}
+
+function serializeProvenance(prov: EntryProvenance): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (prov.agent !== undefined) out.agent = prov.agent;
+  if (prov.model !== undefined) out.model = prov.model;
+  if (prov.promptVersion !== undefined) out.prompt_version = prov.promptVersion;
+  if (prov.citations && prov.citations.length > 0) {
+    out.citations = prov.citations.map((c) => {
+      const item: Record<string, unknown> = { doc: c.doc };
+      if (c.section !== undefined) item.section = c.section;
+      if (c.page !== undefined) item.page = c.page;
+      return item;
+    });
+  }
+  if (prov.traceId !== undefined) out.trace_id = prov.traceId;
+  if (prov.custom !== undefined) out.custom = prov.custom;
+  return out;
+}
+
+function parseProvenance(raw?: WireEntryProvenance | null): EntryProvenance | undefined {
+  if (!raw) return undefined;
+  const out: EntryProvenance = {};
+  if (raw.agent != null) out.agent = raw.agent;
+  if (raw.model != null) out.model = raw.model;
+  if (raw.prompt_version != null) out.promptVersion = raw.prompt_version;
+  if (Array.isArray(raw.citations)) {
+    const citations: SourceCitation[] = raw.citations.map((c) => {
+      const item: SourceCitation = { doc: c.doc };
+      if (c.section != null) item.section = c.section;
+      if (c.page != null) item.page = c.page;
+      return item;
+    });
+    out.citations = citations;
+  }
+  if (raw.trace_id != null) out.traceId = raw.trace_id;
+  if (raw.custom !== undefined && raw.custom !== null) out.custom = raw.custom;
+  return out;
+}
+
+function parseGoldenLockRecord(raw: WireGoldenLockRecord): GoldenLockRecord {
+  const out: GoldenLockRecord = {
+    cacheId: raw.cache_id,
+    bundleId: raw.bundle_id,
+    locked: raw.locked,
+    lockRevision: raw.lock_revision,
+    entryCount: raw.entry_count,
+  };
+  if (raw.golden_version != null) out.goldenVersion = raw.golden_version;
+  if (raw.version_hash != null) out.versionHash = raw.version_hash;
+  if (raw.locked_at != null) out.lockedAt = raw.locked_at;
+  const lockedBy = parseActor(raw.locked_by);
+  if (lockedBy !== undefined) out.lockedBy = lockedBy;
+  if (raw.reason != null) out.reason = raw.reason;
+  return out;
+}
+
+function parsePendingVersionSummary(raw: WirePendingVersionSummary): PendingVersionSummary {
+  const out: PendingVersionSummary = {
+    bundleVersion: raw.bundle_version,
+    entryCount: raw.entry_count,
+    firstSeenAt: raw.first_seen_at,
+    frozenForReview: raw.frozen_for_review,
+    versionHash: raw.version_hash,
+  };
+  if (raw.version_label != null) out.versionLabel = raw.version_label;
+  if (raw.change_note != null) out.changeNote = raw.change_note;
+  return out;
 }
 
 async function decryptAnswerB64(
@@ -195,7 +566,7 @@ async function mapCandidate(
     if (decrypted === undefined) return undefined;
     answer = decrypted;
   }
-  return {
+  const out: Candidate = {
     question: c.question,
     answer,
     etag: c.etag,
@@ -203,6 +574,10 @@ async function mapCandidate(
     probability: c.probability,
     matchedBy: c.matched_by,
   };
+  if (c.trust_status != null) out.trustStatus = c.trust_status;
+  const provenance = parseProvenance(c.provenance);
+  if (provenance !== undefined) out.provenance = provenance;
+  return out;
 }
 
 function resolveKeyring(
@@ -371,6 +746,7 @@ export class SemcacheClient implements PlumbingClient {
     if (req.bundleVersion !== undefined) body.bundle_version = req.bundleVersion;
     if (req.k !== undefined) body.k = req.k;
     if (req.consistent) body.consistent = true;
+    if (req.bypassGoldenLock) body.bypass_golden_lock = true;
 
     const wire = await this.postCacheJson<WireGetResponse>(cacheId, "get", body, {
       retryable: opts?.retry !== false,
@@ -382,7 +758,15 @@ export class SemcacheClient implements PlumbingClient {
     const activeKeyring = resolveKeyring(opts?.keyring, this.keyring);
     checkEncryptionContract(Boolean(wire.encrypted), activeKeyring !== undefined);
 
-    const effectiveVersion = req.bundleVersion ?? DEFAULT_BUNDLE_VERSION;
+    const servedBundleVersion =
+      typeof wire.served_bundle_version === "string" && wire.served_bundle_version.length > 0
+        ? wire.served_bundle_version
+        : (req.bundleVersion ?? DEFAULT_BUNDLE_VERSION);
+    const servedBundleId =
+      typeof wire.served_bundle_id === "string" && wire.served_bundle_id.length > 0
+        ? wire.served_bundle_id
+        : undefined;
+    const effectiveBundleId = servedBundleId ?? req.bundleId;
     const candidates: Candidate[] = [];
     let undecryptableCount = 0;
     for (const raw of wireCandidates) {
@@ -391,8 +775,8 @@ export class SemcacheClient implements PlumbingClient {
         wire.encrypted,
         activeKeyring,
         cacheId,
-        req.bundleId,
-        effectiveVersion,
+        effectiveBundleId,
+        servedBundleVersion,
       );
       if (mapped) {
         candidates.push(mapped);
@@ -404,9 +788,26 @@ export class SemcacheClient implements PlumbingClient {
     const out: GetResponse = {
       cacheId: wire.cache_id,
       encrypted: wire.encrypted,
+      servedBundleVersion,
       candidates,
       reason: wire.reason ?? undefined,
     };
+    if (servedBundleId !== undefined) out.servedBundleId = servedBundleId;
+    if (wire.golden_lock) {
+      const goldenLock: GoldenLockMeta = {
+        goldenVersion: wire.golden_lock.golden_version,
+        bypassed: wire.golden_lock.bypassed,
+      };
+      out.goldenLock = goldenLock;
+    }
+    if (wire.stage_candidate) {
+      const stageCandidate: StageCandidateHint = {
+        bundleVersion: wire.stage_candidate.bundle_version,
+        canonicalQuestion: wire.stage_candidate.canonical_question,
+        needed: wire.stage_candidate.needed,
+      };
+      out.stageCandidate = stageCandidate;
+    }
     if (undecryptableCount > 0) {
       out.undecryptableCount = undecryptableCount;
     }
@@ -451,6 +852,10 @@ export class SemcacheClient implements PlumbingClient {
     if (req.expireAt !== undefined) {
       body.expire_at = req.expireAt instanceof Date ? req.expireAt.toISOString() : req.expireAt;
     }
+    if (req.provenance !== undefined) body.provenance = serializeProvenance(req.provenance);
+    if (req.documents !== undefined) {
+      body.documents = req.documents.map(serializeDocumentManifest);
+    }
 
     const isConditional =
       req.onlyIfNew === true || req.ifMatch !== undefined || req.ifRevision !== undefined;
@@ -484,6 +889,28 @@ export class SemcacheClient implements PlumbingClient {
     return { cacheId: wire.cache_id, deleted: wire.deleted };
   }
 
+  async deleteVersion(
+    cacheId: string,
+    req: DeleteVersionRequest,
+    opts?: CallOptions,
+  ): Promise<DeleteVersionResponse> {
+    const wire = await this.postCacheJson<WireDeleteResponse>(
+      cacheId,
+      "delete-version",
+      {
+        bundle_id: req.bundleId,
+        bundle_version: req.bundleVersion,
+      },
+      {
+        retryable: opts?.retry !== false,
+        idempotencyKey: globalThis.crypto.randomUUID(),
+        timeoutMs: opts?.timeoutMs ?? this.callTimeoutMs,
+        signal: opts?.signal,
+      },
+    );
+    return { cacheId: wire.cache_id, deleted: wire.deleted };
+  }
+
   async deleteBundle(
     cacheId: string,
     bundleId: string,
@@ -494,7 +921,7 @@ export class SemcacheClient implements PlumbingClient {
       "delete-bundle",
       { bundle_id: bundleId },
       {
-        retryable: true,
+        retryable: opts?.retry !== false,
         idempotencyKey: globalThis.crypto.randomUUID(),
         timeoutMs: opts?.timeoutMs ?? this.callTimeoutMs,
         signal: opts?.signal,
@@ -519,20 +946,33 @@ export class SemcacheClient implements PlumbingClient {
     const body: Record<string, unknown> = { bundle_id: req.bundleId };
     if (req.limit !== undefined) body.limit = req.limit;
     if (req.cursor !== undefined) body.cursor = req.cursor;
+    if (req.consistent) body.consistent = true;
 
     const wire = await this.postCacheJson<WireVersionsPage>(cacheId, "versions", body, {
-      retryable: true,
+      retryable: opts?.retry !== false,
       timeoutMs: opts?.timeoutMs ?? this.callTimeoutMs,
       signal: opts?.signal,
     });
 
     const wireItems = assertArrayField<WireVersionRecord>(wire.items, "items");
     return {
-      items: wireItems.map((item) => ({
-        bundleVersion: item.bundle_version,
-        previousVersion: item.previous_version ?? undefined,
-        firstSeenAt: item.first_seen_at,
-      })),
+      items: wireItems.map((item) => {
+        const rec: BundleVersionRecord = {
+          bundleVersion: item.bundle_version,
+          previousVersion: item.previous_version ?? undefined,
+          firstSeenAt: item.first_seen_at,
+        };
+        if (item.version_label != null) rec.versionLabel = item.version_label;
+        if (item.change_note != null) rec.changeNote = item.change_note;
+        if (item.frozen_for_review != null) rec.frozenForReview = item.frozen_for_review;
+        if (item.is_golden != null) rec.isGolden = item.is_golden;
+        if (item.entry_count != null) rec.entryCount = item.entry_count;
+        if (item.version_hash != null) rec.versionHash = item.version_hash;
+        if (Array.isArray(item.documents)) {
+          rec.documents = item.documents.map(parseDocumentManifest);
+        }
+        return rec;
+      }),
       nextCursor: wire.next_cursor ?? undefined,
     };
   }
@@ -597,7 +1037,7 @@ export class SemcacheClient implements PlumbingClient {
         }
         answer = decrypted;
       }
-      items.push({
+      const entry: EntryRecord = {
         id: raw.id,
         bundleId: raw.bundle_id,
         bundleVersion: raw.bundle_version,
@@ -609,7 +1049,17 @@ export class SemcacheClient implements PlumbingClient {
         createdAt: raw.created_at,
         updatedAt: raw.updated_at,
         expiresAt: raw.expires_at ?? undefined,
-      });
+      };
+      if (raw.trust_status != null) entry.trustStatus = raw.trust_status;
+      if (raw.verified_at != null) entry.verifiedAt = raw.verified_at;
+      const verifiedBy = parseActor(raw.verified_by);
+      if (verifiedBy !== undefined) entry.verifiedBy = verifiedBy;
+      if (raw.verification_reason != null) entry.verificationReason = raw.verification_reason;
+      const provenance = parseProvenance(raw.provenance);
+      if (provenance !== undefined) entry.provenance = provenance;
+      if (raw.hits_30d != null) entry.hits30d = raw.hits_30d;
+      if (raw.pending_v2_update != null) entry.pendingV2Update = raw.pending_v2_update;
+      items.push(entry);
     }
 
     const out: ListEntriesResponse = {
@@ -656,12 +1106,29 @@ export class SemcacheClient implements PlumbingClient {
 
     const wireItems = assertArrayField<WireBundleSummaryRecord>(wire.items, "items");
     return {
-      items: wireItems.map((item) => ({
-        bundleId: item.bundle_id,
-        createdAt: item.created_at,
-        versionCount: item.version_count,
-        entryCount: item.entry_count,
-      })),
+      items: wireItems.map((item) => {
+        const summary: BundleSummaryRecord = {
+          bundleId: item.bundle_id,
+          createdAt: item.created_at,
+          versionCount: item.version_count,
+          entryCount: item.entry_count,
+        };
+        if (item.title != null) summary.title = item.title;
+        if (item.description != null) summary.description = item.description;
+        if (item.owner_team != null) summary.ownerTeam = item.owner_team;
+        if (Array.isArray(item.tags)) summary.tags = item.tags;
+        if (item.golden_version != null) summary.goldenVersion = item.golden_version;
+        if (item.pending_version_count != null) {
+          summary.pendingVersionCount = item.pending_version_count;
+        }
+        if (item.verified_entry_count != null) {
+          summary.verifiedEntryCount = item.verified_entry_count;
+        }
+        if (Array.isArray(item.documents)) {
+          summary.documents = item.documents.map(parseDocumentManifest);
+        }
+        return summary;
+      }),
       nextCursor: wire.next_cursor ?? undefined,
     };
   }
@@ -686,6 +1153,7 @@ export class SemcacheClient implements PlumbingClient {
       to_version: req.toVersion,
       question: sanitizeQuestion(req.question),
     };
+    if (req.consistent) body.consistent = true;
 
     const wire = await this.postCacheJson<WireDiffResponse>(cacheId, "diff", body, {
       retryable: opts?.retry !== false,
@@ -714,7 +1182,7 @@ export class SemcacheClient implements PlumbingClient {
           activeKeyring,
           cacheId,
           req.bundleId,
-          ver,
+          side.bundle_version || ver,
         );
         if (!candidate && wire.encrypted && activeKeyring) {
           undecryptableCount++;
@@ -751,6 +1219,497 @@ export class SemcacheClient implements PlumbingClient {
       out.undecryptableCount = undecryptableCount;
     }
     return out;
+  }
+
+  async upsertBundleMetadata(
+    cacheId: string,
+    req: UpsertBundleMetadataRequest,
+    opts?: CallOptions,
+  ): Promise<BundleMetadataResponse> {
+    const body: Record<string, unknown> = { bundle_id: req.bundleId };
+    if (req.title !== undefined) body.title = req.title;
+    if (req.description !== undefined) body.description = req.description;
+    if (req.tags !== undefined) body.tags = req.tags;
+    if (req.ownerTeam !== undefined) body.owner_team = req.ownerTeam;
+    if (req.bundleVersion !== undefined) body.bundle_version = req.bundleVersion;
+    if (req.versionLabel !== undefined) body.version_label = req.versionLabel;
+    if (req.changeNote !== undefined) body.change_note = req.changeNote;
+    if (req.documents !== undefined) {
+      body.documents = req.documents.map(serializeDocumentManifest);
+    }
+
+    const wire = await this.postCacheJson<WireBundleMetadataResponse>(
+      cacheId,
+      "bundles/metadata",
+      body,
+      {
+        retryable: false,
+        timeoutMs: opts?.timeoutMs ?? this.callTimeoutMs,
+        signal: opts?.signal,
+      },
+    );
+    const out: BundleMetadataResponse = {
+      cacheId: wire.cache_id,
+      bundleId: wire.bundle_id,
+      updated: wire.updated,
+    };
+    if (wire.bundle_version != null) out.bundleVersion = wire.bundle_version;
+    return out;
+  }
+
+  async goldenLock(
+    cacheId: string,
+    req: GoldenLockRequest,
+    opts?: CallOptions,
+  ): Promise<GoldenLockRecord> {
+    const body: Record<string, unknown> = {
+      bundle_id: req.bundleId,
+      bundle_version: req.bundleVersion,
+    };
+    if (req.expectedVersionHash !== undefined) {
+      body.expected_version_hash = req.expectedVersionHash;
+    }
+    if (req.reason !== undefined) body.reason = req.reason;
+
+    const wire = await this.postCacheJson<WireGoldenLockRecord>(
+      cacheId,
+      "golden-lock/lock",
+      body,
+      {
+        retryable: false,
+        timeoutMs: opts?.timeoutMs ?? this.callTimeoutMs,
+        signal: opts?.signal,
+      },
+    );
+    return parseGoldenLockRecord(wire);
+  }
+
+  async goldenApprove(
+    cacheId: string,
+    req: GoldenApproveRequest,
+    opts?: CallOptions,
+  ): Promise<GoldenApproveResponse> {
+    const body: Record<string, unknown> = {
+      bundle_id: req.bundleId,
+      bundle_version: req.bundleVersion,
+      expected_version_hash: req.expectedVersionHash,
+    };
+    if (req.expectedGoldenVersion !== undefined) {
+      body.expected_golden_version = req.expectedGoldenVersion;
+    }
+    if (req.expectedLockRevision !== undefined) {
+      body.expected_lock_revision = req.expectedLockRevision;
+    }
+    if (req.allowMissingKeys) body.allow_missing_keys = true;
+    if (req.reason !== undefined) body.reason = req.reason;
+
+    const wire = await this.postCacheJson<WireGoldenApproveResponse>(
+      cacheId,
+      "golden-lock/approve",
+      body,
+      {
+        retryable: false,
+        timeoutMs: opts?.timeoutMs ?? this.callTimeoutMs,
+        signal: opts?.signal,
+      },
+    );
+    return {
+      ...parseGoldenLockRecord(wire),
+      previousGoldenVersion: wire.previous_golden_version,
+      action: wire.action,
+      missingKeysCount: wire.missing_keys_count,
+    };
+  }
+
+  async goldenUnlock(
+    cacheId: string,
+    req: GoldenUnlockRequest,
+    opts?: CallOptions,
+  ): Promise<GoldenLockRecord> {
+    const body: Record<string, unknown> = { bundle_id: req.bundleId };
+    if (req.expectedGoldenVersion !== undefined) {
+      body.expected_golden_version = req.expectedGoldenVersion;
+    }
+    if (req.expectedLockRevision !== undefined) {
+      body.expected_lock_revision = req.expectedLockRevision;
+    }
+    if (req.reason !== undefined) body.reason = req.reason;
+
+    const wire = await this.postCacheJson<WireGoldenLockRecord>(
+      cacheId,
+      "golden-lock/unlock",
+      body,
+      {
+        retryable: false,
+        timeoutMs: opts?.timeoutMs ?? this.callTimeoutMs,
+        signal: opts?.signal,
+      },
+    );
+    return parseGoldenLockRecord(wire);
+  }
+
+  private async goldenFreezeOp(
+    cacheId: string,
+    suffix: "golden-lock/freeze" | "golden-lock/unfreeze",
+    req: GoldenFreezeRequest,
+    opts?: CallOptions,
+  ): Promise<GoldenFreezeResponse> {
+    const body: Record<string, unknown> = {
+      bundle_id: req.bundleId,
+      bundle_version: req.bundleVersion,
+    };
+    if (req.reason !== undefined) body.reason = req.reason;
+
+    const wire = await this.postCacheJson<WireGoldenFreezeResponse>(cacheId, suffix, body, {
+      retryable: false,
+      timeoutMs: opts?.timeoutMs ?? this.callTimeoutMs,
+      signal: opts?.signal,
+    });
+    const out: GoldenFreezeResponse = {
+      cacheId: wire.cache_id,
+      bundleId: wire.bundle_id,
+      bundleVersion: wire.bundle_version,
+      frozenForReview: wire.frozen_for_review,
+      versionHash: wire.version_hash,
+      entryCount: wire.entry_count,
+    };
+    if (wire.frozen_at != null) out.frozenAt = wire.frozen_at;
+    return out;
+  }
+
+  async goldenFreeze(
+    cacheId: string,
+    req: GoldenFreezeRequest,
+    opts?: CallOptions,
+  ): Promise<GoldenFreezeResponse> {
+    return this.goldenFreezeOp(cacheId, "golden-lock/freeze", req, opts);
+  }
+
+  async goldenUnfreeze(
+    cacheId: string,
+    req: GoldenFreezeRequest,
+    opts?: CallOptions,
+  ): Promise<GoldenFreezeResponse> {
+    return this.goldenFreezeOp(cacheId, "golden-lock/unfreeze", req, opts);
+  }
+
+  async goldenStatus(
+    cacheId: string,
+    req: GoldenStatusRequest,
+    opts?: CallOptions,
+  ): Promise<GoldenLockStatusResponse> {
+    const body: Record<string, unknown> = { bundle_id: req.bundleId };
+    if (req.consistent) body.consistent = true;
+
+    const wire = await this.postCacheJson<WireGoldenStatusResponse>(
+      cacheId,
+      "golden-lock/status",
+      body,
+      {
+        retryable: opts?.retry !== false,
+        timeoutMs: opts?.timeoutMs ?? this.callTimeoutMs,
+        signal: opts?.signal,
+      },
+    );
+    return {
+      ...parseGoldenLockRecord(wire),
+      pendingVersions: Array.isArray(wire.pending_versions)
+        ? wire.pending_versions.map(parsePendingVersionSummary)
+        : [],
+    };
+  }
+
+  async goldenList(
+    cacheId: string,
+    req: GoldenListRequest = {},
+    opts?: CallOptions,
+  ): Promise<Page<GoldenLockStatusSummary>> {
+    const body: Record<string, unknown> = {};
+    if (req.match !== undefined) body.match = req.match;
+    if (req.pendingOnly) body.pending_only = true;
+    if (req.limit !== undefined) body.limit = req.limit;
+    if (req.cursor !== undefined) body.cursor = req.cursor;
+    if (req.consistent) body.consistent = true;
+
+    const wire = await this.postCacheJson<WireGoldenListPage>(
+      cacheId,
+      "golden-lock/list",
+      body,
+      {
+        retryable: opts?.retry !== false,
+        timeoutMs: opts?.timeoutMs ?? this.callTimeoutMs,
+        signal: opts?.signal,
+      },
+    );
+    const wireItems = assertArrayField<WireGoldenListSummary>(wire.items, "items");
+    return {
+      items: wireItems.map((item) => {
+        const out: GoldenLockStatusSummary = {
+          bundleId: item.bundle_id,
+          goldenVersion: item.golden_version,
+          lockRevision: item.lock_revision,
+          entryCount: item.entry_count,
+          lockedAt: item.locked_at,
+          pendingVersionCount: item.pending_version_count,
+        };
+        if (item.title != null) out.title = item.title;
+        if (item.newest_pending_version != null) {
+          out.newestPendingVersion = parsePendingVersionSummary(item.newest_pending_version);
+        }
+        return out;
+      }),
+      nextCursor: wire.next_cursor ?? undefined,
+    };
+  }
+
+  iterGoldenList(
+    cacheId: string,
+    req: GoldenListRequest = {},
+    opts?: CallOptions,
+  ): AsyncGenerator<GoldenLockStatusSummary, void, undefined> {
+    return paginate(
+      (cursor) =>
+        this.goldenList(cacheId, cursor === undefined ? req : { ...req, cursor }, opts),
+      req.cursor,
+      opts?.signal,
+    );
+  }
+
+  async goldenReview(
+    cacheId: string,
+    req: GoldenReviewRequest,
+    opts?: CallOptions,
+  ): Promise<GoldenReviewResponse> {
+    const includeAnswers = req.includeAnswers ?? true;
+    const body: Record<string, unknown> = {
+      bundle_id: req.bundleId,
+      candidate_version: req.candidateVersion,
+      include_answers: includeAnswers,
+    };
+    if (req.statusFilter !== undefined) body.status_filter = req.statusFilter;
+    if (req.match !== undefined) body.match = req.match;
+    if (req.limit !== undefined) body.limit = req.limit;
+    if (req.cursor !== undefined) body.cursor = req.cursor;
+    if (req.consistent) body.consistent = true;
+
+    const wire = await this.postCacheJson<WireGoldenReviewResponse>(
+      cacheId,
+      "golden-lock/review",
+      body,
+      {
+        retryable: opts?.retry !== false,
+        timeoutMs: opts?.timeoutMs ?? this.callTimeoutMs,
+        signal: opts?.signal,
+      },
+    );
+
+    if (!wire.summary || typeof wire.summary !== "object") {
+      throw new SemcacheError({
+        kind: "internal",
+        status: 500,
+        detail: "malformed server response: missing 'summary' in golden review response",
+      });
+    }
+    const wireItems = assertArrayField<WireGoldenReviewItem>(wire.items, "items");
+    const activeKeyring = resolveKeyring(opts?.keyring, this.keyring);
+    const hasAnswer =
+      includeAnswers ||
+      wireItems.some((item) => item.golden?.answer != null || item.candidate?.answer != null);
+    if (hasAnswer) {
+      checkEncryptionContract(Boolean(wire.encrypted), activeKeyring !== undefined);
+    }
+
+    const effectiveBundleId = wire.bundle_id || req.bundleId;
+    let undecryptableCount = 0;
+
+    const mapSide = async (
+      side: WireGoldenReviewSide | null | undefined,
+      ver: string,
+      question: string,
+    ): Promise<GoldenReviewSide | undefined> => {
+      if (!side) return undefined;
+      let answer = side.answer ?? undefined;
+      if (wire.encrypted && activeKeyring && answer !== undefined) {
+        const decrypted = await decryptAnswerB64(
+          answer,
+          activeKeyring,
+          cacheId,
+          effectiveBundleId,
+          ver,
+          question,
+        );
+        if (decrypted === undefined) {
+          undecryptableCount++;
+        }
+        answer = decrypted;
+      }
+      const mapped: GoldenReviewSide = {
+        answerDigest: side.answer_digest,
+        answerBytes: side.answer_bytes,
+        etag: side.etag,
+        revision: side.revision,
+        trustStatus: side.trust_status ?? "auto_cached",
+        updatedAt: side.updated_at,
+      };
+      if (answer !== undefined) mapped.answer = answer;
+      return mapped;
+    };
+
+    const items: GoldenReviewItem[] = [];
+    for (const raw of wireItems) {
+      const textDiff: TextDiffPayload | undefined = raw.text_diff
+        ? {
+            changed: raw.text_diff.changed,
+            granularity: raw.text_diff.granularity,
+            segments: Array.isArray(raw.text_diff.segments)
+              ? raw.text_diff.segments.map((s) => ({ op: s.op, text: s.text }))
+              : [],
+            insertedChars: raw.text_diff.inserted_chars,
+            deletedChars: raw.text_diff.deleted_chars,
+          }
+        : undefined;
+      const item: GoldenReviewItem = {
+        question: raw.question,
+        status: raw.status,
+      };
+      const goldenSide = await mapSide(raw.golden, wire.summary.golden_version, raw.question);
+      if (goldenSide !== undefined) item.golden = goldenSide;
+      const candidateSide = await mapSide(
+        raw.candidate,
+        wire.summary.candidate_version,
+        raw.question,
+      );
+      if (candidateSide !== undefined) item.candidate = candidateSide;
+      if (textDiff !== undefined) item.textDiff = textDiff;
+      items.push(item);
+    }
+
+    const documentDiffs: DocumentDiffItem[] = Array.isArray(wire.document_diffs)
+      ? wire.document_diffs.map((d) => {
+          const item: DocumentDiffItem = {
+            docKey: d.doc_key,
+            status: d.status,
+          };
+          if (d.from != null) item.from = parseDocumentManifest(d.from);
+          if (d.to != null) item.to = parseDocumentManifest(d.to);
+          return item;
+        })
+      : [];
+
+    const out: GoldenReviewResponse = {
+      cacheId: wire.cache_id,
+      encrypted: wire.encrypted,
+      bundleId: wire.bundle_id,
+      summary: {
+        goldenVersion: wire.summary.golden_version,
+        goldenVersionHash: wire.summary.golden_version_hash,
+        candidateVersion: wire.summary.candidate_version,
+        candidateVersionHash: wire.summary.candidate_version_hash,
+        candidateFrozenForReview: wire.summary.candidate_frozen_for_review,
+        goldenEntryCount: wire.summary.golden_entry_count,
+        candidateEntryCount: wire.summary.candidate_entry_count,
+        unchangedCount: wire.summary.unchanged_count,
+        changedCount: wire.summary.changed_count,
+        missingInCandidateCount: wire.summary.missing_in_candidate_count,
+        addedInCandidateCount: wire.summary.added_in_candidate_count,
+        readyToApprove: wire.summary.ready_to_approve,
+      },
+      documentDiffs,
+      items,
+      nextCursor: wire.next_cursor ?? undefined,
+    };
+    if (undecryptableCount > 0) {
+      out.undecryptableCount = undecryptableCount;
+    }
+    return out;
+  }
+
+  async goldenHistory(
+    cacheId: string,
+    req: GoldenHistoryRequest,
+    opts?: CallOptions,
+  ): Promise<Page<GoldenLockHistoryRecord>> {
+    const body: Record<string, unknown> = { bundle_id: req.bundleId };
+    if (req.limit !== undefined) body.limit = req.limit;
+    if (req.cursor !== undefined) body.cursor = req.cursor;
+    if (req.consistent) body.consistent = true;
+
+    const wire = await this.postCacheJson<WireGoldenHistoryPage>(
+      cacheId,
+      "golden-lock/history",
+      body,
+      {
+        retryable: opts?.retry !== false,
+        timeoutMs: opts?.timeoutMs ?? this.callTimeoutMs,
+        signal: opts?.signal,
+      },
+    );
+    const wireItems = assertArrayField<WireGoldenHistoryRecord>(wire.items, "items");
+    return {
+      items: wireItems.map((item) => {
+        const rec: GoldenLockHistoryRecord = {
+          id: item.id,
+          action: item.action,
+          lockRevision: item.lock_revision,
+          createdAt: item.created_at,
+        };
+        if (item.from_version != null) rec.fromVersion = item.from_version;
+        if (item.to_version != null) rec.toVersion = item.to_version;
+        if (item.version_hash != null) rec.versionHash = item.version_hash;
+        const actor = parseActor(item.actor);
+        if (actor !== undefined) rec.actor = actor;
+        if (item.reason != null) rec.reason = item.reason;
+        return rec;
+      }),
+      nextCursor: wire.next_cursor ?? undefined,
+    };
+  }
+
+  iterGoldenHistory(
+    cacheId: string,
+    req: GoldenHistoryRequest,
+    opts?: CallOptions,
+  ): AsyncGenerator<GoldenLockHistoryRecord, void, undefined> {
+    return paginate(
+      (cursor) =>
+        this.goldenHistory(cacheId, cursor === undefined ? req : { ...req, cursor }, opts),
+      req.cursor,
+      opts?.signal,
+    );
+  }
+
+  async goldenCopyVersion(
+    cacheId: string,
+    req: GoldenCopyVersionRequest,
+    opts?: CallOptions,
+  ): Promise<GoldenCopyVersionResponse> {
+    const body: Record<string, unknown> = {
+      bundle_id: req.bundleId,
+      from_version: req.fromVersion,
+      to_version: req.toVersion,
+    };
+    if (req.questions !== undefined) body.questions = req.questions;
+    if (req.overwrite) body.overwrite = true;
+
+    const wire = await this.postCacheJson<WireGoldenCopyVersionResponse>(
+      cacheId,
+      "golden-lock/copy-version",
+      body,
+      {
+        retryable: false,
+        timeoutMs: opts?.timeoutMs ?? this.callTimeoutMs,
+        signal: opts?.signal,
+      },
+    );
+    return {
+      cacheId: wire.cache_id,
+      bundleId: wire.bundle_id,
+      fromVersion: wire.from_version,
+      toVersion: wire.to_version,
+      copiedCount: wire.copied_count,
+      skippedCount: wire.skipped_count,
+      toVersionHash: wire.to_version_hash,
+    };
   }
 
   async getOrSet(

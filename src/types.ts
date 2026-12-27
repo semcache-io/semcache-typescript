@@ -171,6 +171,68 @@ export interface RegionsResponse {
 
 export type MatchedBy = "exact_text" | "meaning";
 export type NoCandidatesReason = "no_entries" | "no_match" | "unavailable";
+export type ActorKind = "api_key" | "user" | "system";
+export type TrustStatus = "auto_cached" | "human_verified" | "human_edited";
+export type GoldenLockAction =
+  | "locked"
+  | "frozen"
+  | "unfrozen"
+  | "approved"
+  | "rolled_back"
+  | "unlocked";
+export type GoldenReviewStatus =
+  | "unchanged"
+  | "changed"
+  | "missing_in_candidate"
+  | "added_in_candidate";
+export type TextDiffOp = "equal" | "delete" | "insert";
+export type TextDiffGranularity = "word" | "line" | "summary_only";
+export type DocumentDiffStatus = "modified" | "added" | "removed" | "unchanged";
+
+export interface Actor {
+  kind: ActorKind;
+  id?: string;
+  label?: string;
+}
+
+export interface SourceCitation {
+  doc: string;
+  section?: string;
+  page?: string;
+}
+
+export interface EntryProvenance {
+  agent?: string;
+  model?: string;
+  promptVersion?: string;
+  citations?: SourceCitation[];
+  traceId?: string;
+  custom?: unknown;
+}
+
+export interface DocumentManifestEntry {
+  docId?: string;
+  title?: string;
+  filename: string;
+  hash: string;
+  sizeBytes: number;
+  description?: string;
+  createdAt?: string;
+  updatedAt?: string;
+  mimeType?: string;
+  sourceUrl?: string;
+}
+
+export interface GoldenLockMeta {
+  goldenVersion: string;
+  bypassed: boolean;
+}
+
+export interface StageCandidateHint {
+  bundleVersion: string;
+  canonicalQuestion: string;
+  needed: boolean;
+}
 
 export interface Candidate {
   question: string;
@@ -179,6 +241,8 @@ export interface Candidate {
   revision: number;
   probability: number;
   matchedBy: MatchedBy;
+  trustStatus?: TrustStatus;
+  provenance?: EntryProvenance;
 }
 
 export interface GetRequest {
@@ -187,11 +251,19 @@ export interface GetRequest {
   question: string;
   k?: number;
   consistent?: boolean;
+  /** Explicitly bypass an active Golden Lock to inspect `bundleVersion`. */
+  bypassGoldenLock?: boolean;
 }
 
 export interface GetResponse {
   cacheId: string;
   encrypted: boolean;
+  /** Effective bundle version that served this lookup (used for AAD decryption when Golden-Locked). */
+  servedBundleVersion?: string;
+  /** Target bundle ID when the requested `bundleId` resolved through an active merge alias. */
+  servedBundleId?: string;
+  goldenLock?: GoldenLockMeta;
+  stageCandidate?: StageCandidateHint;
   candidates: Candidate[];
   reason?: NoCandidatesReason;
   /** Count of encrypted candidates skipped because they could not be decrypted with the active keyring. */
@@ -208,6 +280,8 @@ export interface SetRequest {
   ifRevision?: number;
   expireInSeconds?: number;
   expireAt?: Date | string;
+  provenance?: EntryProvenance;
+  documents?: DocumentManifestEntry[];
 }
 
 export interface SetResponse {
@@ -224,6 +298,16 @@ export interface DeleteRequest {
 }
 
 export interface DeleteResponse {
+  cacheId: string;
+  deleted: boolean;
+}
+
+export interface DeleteVersionRequest {
+  bundleId: string;
+  bundleVersion: string;
+}
+
+export interface DeleteVersionResponse {
   cacheId: string;
   deleted: boolean;
 }
@@ -249,12 +333,20 @@ export interface VersionsRequest {
   bundleId: string;
   limit?: number;
   cursor?: string;
+  consistent?: boolean;
 }
 
 export interface BundleVersionRecord {
   bundleVersion: string;
   previousVersion?: string;
   firstSeenAt: string;
+  versionLabel?: string;
+  changeNote?: string;
+  frozenForReview?: boolean;
+  isGolden?: boolean;
+  entryCount?: number;
+  versionHash?: string;
+  documents?: DocumentManifestEntry[];
 }
 
 export interface Page<T> {
@@ -288,6 +380,13 @@ export interface EntryRecord {
   createdAt: string;
   updatedAt: string;
   expiresAt?: string;
+  trustStatus?: TrustStatus;
+  verifiedAt?: string;
+  verifiedBy?: Actor;
+  verificationReason?: string;
+  provenance?: EntryProvenance;
+  hits30d?: number;
+  pendingV2Update?: boolean;
 }
 
 export interface ListEntriesResponse {
@@ -312,6 +411,14 @@ export interface BundleSummaryRecord {
   createdAt: string;
   versionCount: number;
   entryCount: number;
+  title?: string;
+  description?: string;
+  ownerTeam?: string;
+  tags?: string[];
+  goldenVersion?: string;
+  pendingVersionCount?: number;
+  verifiedEntryCount?: number;
+  documents?: DocumentManifestEntry[];
 }
 
 export interface DiffRequest {
@@ -319,6 +426,7 @@ export interface DiffRequest {
   fromVersion: string;
   toVersion: string;
   question: string;
+  consistent?: boolean;
 }
 
 export interface DiffSide {
@@ -339,12 +447,242 @@ export interface DiffResponse {
   undecryptableCount?: number;
 }
 
+export interface UpsertBundleMetadataRequest {
+  bundleId: string;
+  title?: string;
+  description?: string;
+  tags?: string[];
+  ownerTeam?: string;
+  bundleVersion?: string;
+  versionLabel?: string;
+  changeNote?: string;
+  documents?: DocumentManifestEntry[];
+}
+
+export interface BundleMetadataResponse {
+  cacheId: string;
+  bundleId: string;
+  bundleVersion?: string;
+  updated: boolean;
+}
+
+export interface GoldenLockRequest {
+  bundleId: string;
+  bundleVersion: string;
+  expectedVersionHash?: string;
+  reason?: string;
+}
+
+export interface GoldenLockRecord {
+  cacheId: string;
+  bundleId: string;
+  locked: boolean;
+  goldenVersion?: string;
+  versionHash?: string;
+  lockRevision: number;
+  entryCount: number;
+  lockedAt?: string;
+  lockedBy?: Actor;
+  reason?: string;
+}
+
+export interface GoldenFreezeRequest {
+  bundleId: string;
+  bundleVersion: string;
+  reason?: string;
+}
+
+export interface GoldenFreezeResponse {
+  cacheId: string;
+  bundleId: string;
+  bundleVersion: string;
+  frozenForReview: boolean;
+  versionHash: string;
+  entryCount: number;
+  frozenAt?: string;
+}
+
+export interface GoldenReviewRequest {
+  bundleId: string;
+  candidateVersion: string;
+  statusFilter?: GoldenReviewStatus[];
+  match?: string;
+  includeAnswers?: boolean;
+  limit?: number;
+  cursor?: string;
+  consistent?: boolean;
+}
+
+export interface GoldenReviewSummary {
+  goldenVersion: string;
+  goldenVersionHash: string;
+  candidateVersion: string;
+  candidateVersionHash: string;
+  candidateFrozenForReview: boolean;
+  goldenEntryCount: number;
+  candidateEntryCount: number;
+  unchangedCount: number;
+  changedCount: number;
+  missingInCandidateCount: number;
+  addedInCandidateCount: number;
+  readyToApprove: boolean;
+}
+
+export interface GoldenReviewSide {
+  answer?: string;
+  answerDigest: string;
+  answerBytes: number;
+  etag: string;
+  revision: number;
+  trustStatus: TrustStatus;
+  updatedAt: string;
+}
+
+export interface TextDiffSegment {
+  op: TextDiffOp;
+  text: string;
+}
+
+export interface TextDiffPayload {
+  changed: boolean;
+  granularity: TextDiffGranularity;
+  segments: TextDiffSegment[];
+  insertedChars: number;
+  deletedChars: number;
+}
+
+export interface GoldenReviewItem {
+  question: string;
+  status: GoldenReviewStatus;
+  golden?: GoldenReviewSide;
+  candidate?: GoldenReviewSide;
+  textDiff?: TextDiffPayload;
+}
+
+export interface DocumentDiffItem {
+  docKey: string;
+  status: DocumentDiffStatus;
+  from?: DocumentManifestEntry;
+  to?: DocumentManifestEntry;
+}
+
+export interface GoldenReviewResponse {
+  cacheId: string;
+  encrypted: boolean;
+  bundleId: string;
+  summary: GoldenReviewSummary;
+  documentDiffs: DocumentDiffItem[];
+  items: GoldenReviewItem[];
+  nextCursor?: string;
+  /** Count of encrypted review sides whose answer could not be decrypted with the active keyring. */
+  undecryptableCount?: number;
+}
+
+export interface GoldenCopyVersionRequest {
+  bundleId: string;
+  fromVersion: string;
+  toVersion: string;
+  questions?: string[];
+  overwrite?: boolean;
+}
+
+export interface GoldenCopyVersionResponse {
+  cacheId: string;
+  bundleId: string;
+  fromVersion: string;
+  toVersion: string;
+  copiedCount: number;
+  skippedCount: number;
+  toVersionHash: string;
+}
+
+export interface GoldenApproveRequest {
+  bundleId: string;
+  bundleVersion: string;
+  expectedVersionHash: string;
+  expectedGoldenVersion?: string;
+  expectedLockRevision?: number;
+  allowMissingKeys?: boolean;
+  reason?: string;
+}
+
+export interface GoldenApproveResponse extends GoldenLockRecord {
+  previousGoldenVersion: string;
+  action: GoldenLockAction;
+  missingKeysCount: number;
+}
+
+export interface GoldenUnlockRequest {
+  bundleId: string;
+  expectedGoldenVersion?: string;
+  expectedLockRevision?: number;
+  reason?: string;
+}
+
+export interface GoldenStatusRequest {
+  bundleId: string;
+  consistent?: boolean;
+}
+
+export interface PendingVersionSummary {
+  bundleVersion: string;
+  versionLabel?: string;
+  changeNote?: string;
+  entryCount: number;
+  firstSeenAt: string;
+  frozenForReview: boolean;
+  versionHash: string;
+}
+
+export interface GoldenLockStatusResponse extends GoldenLockRecord {
+  pendingVersions: PendingVersionSummary[];
+}
+
+export interface GoldenListRequest {
+  match?: string;
+  pendingOnly?: boolean;
+  limit?: number;
+  cursor?: string;
+  consistent?: boolean;
+}
+
+export interface GoldenLockStatusSummary {
+  bundleId: string;
+  title?: string;
+  goldenVersion: string;
+  lockRevision: number;
+  entryCount: number;
+  lockedAt: string;
+  pendingVersionCount: number;
+  newestPendingVersion?: PendingVersionSummary;
+}
+
+export interface GoldenHistoryRequest {
+  bundleId: string;
+  limit?: number;
+  cursor?: string;
+  consistent?: boolean;
+}
+
+export interface GoldenLockHistoryRecord {
+  id: string;
+  action: GoldenLockAction;
+  fromVersion?: string;
+  toVersion?: string;
+  versionHash?: string;
+  lockRevision: number;
+  actor?: Actor;
+  reason?: string;
+  createdAt: string;
+}
+
 export interface ProducedAnswer {
   answer: string;
   /** Whether to store the produced answer in Semcache. Defaults to `true`. */
   cacheable?: boolean;
   expireInSeconds?: number;
   expireAt?: Date | string;
+  provenance?: EntryProvenance;
 }
 
 export interface GetOrSetRequest {
@@ -352,6 +690,16 @@ export interface GetOrSetRequest {
   bundleVersion?: string;
   question: string;
   consistent?: boolean;
+  bypassGoldenLock?: boolean;
+  documents?: DocumentManifestEntry[];
+  /**
+   * Optional opt-in background staging hook invoked on Golden-Locked hits when the server
+   * signals `stageCandidate.needed === true`. Strictly a silent no-op if omitted.
+   */
+  stageCandidateProduce?: (
+    canonicalQuestion: string,
+    previousAnswer?: string,
+  ) => ProducedAnswer | Promise<ProducedAnswer>;
   signal?: AbortSignal;
 }
 
@@ -393,6 +741,7 @@ export type GetOrSetOutcome =
 export interface BundleGetOptions extends CallOptions {
   k?: number;
   consistent?: boolean;
+  bypassGoldenLock?: boolean;
 }
 
 export interface BundleSetOptions extends CallOptions {
@@ -401,13 +750,23 @@ export interface BundleSetOptions extends CallOptions {
   ifRevision?: number;
   expireInSeconds?: number;
   expireAt?: Date | string;
+  provenance?: EntryProvenance;
+  documents?: DocumentManifestEntry[];
 }
 
 export interface BundleGetOrSetOptions extends GetOrSetOptions {
   consistent?: boolean;
+  bypassGoldenLock?: boolean;
+  documents?: DocumentManifestEntry[];
+  stageCandidateProduce?: (
+    canonicalQuestion: string,
+    previousAnswer?: string,
+  ) => ProducedAnswer | Promise<ProducedAnswer>;
 }
 
-export type BundleDiffOptions = CallOptions;
+export interface BundleDiffOptions extends CallOptions {
+  consistent?: boolean;
+}
 
 export interface BundleListEntriesOptions extends CallOptions {
   match?: string;
@@ -421,6 +780,68 @@ export interface BundleListEntriesOptions extends CallOptions {
 export interface BundleVersionsOptions extends CallOptions {
   limit?: number;
   cursor?: string;
+  consistent?: boolean;
+}
+
+export interface BundleUpsertMetadataOptions extends CallOptions {
+  title?: string;
+  description?: string;
+  tags?: string[];
+  ownerTeam?: string;
+  bundleVersion?: string;
+  versionLabel?: string;
+  changeNote?: string;
+  documents?: DocumentManifestEntry[];
+}
+
+export interface BundleGoldenLockOptions extends CallOptions {
+  bundleVersion?: string;
+  expectedVersionHash?: string;
+  reason?: string;
+}
+
+export interface BundleGoldenApproveOptions extends CallOptions {
+  bundleVersion?: string;
+  expectedVersionHash: string;
+  expectedGoldenVersion?: string;
+  expectedLockRevision?: number;
+  allowMissingKeys?: boolean;
+  reason?: string;
+}
+
+export interface BundleGoldenUnlockOptions extends CallOptions {
+  expectedGoldenVersion?: string;
+  expectedLockRevision?: number;
+  reason?: string;
+}
+
+export interface BundleGoldenFreezeOptions extends CallOptions {
+  bundleVersion?: string;
+  reason?: string;
+}
+
+export interface BundleGoldenStatusOptions extends CallOptions {
+  consistent?: boolean;
+}
+
+export interface BundleGoldenReviewOptions extends CallOptions {
+  statusFilter?: GoldenReviewStatus[];
+  match?: string;
+  includeAnswers?: boolean;
+  limit?: number;
+  cursor?: string;
+  consistent?: boolean;
+}
+
+export interface BundleGoldenHistoryOptions extends CallOptions {
+  limit?: number;
+  cursor?: string;
+  consistent?: boolean;
+}
+
+export interface BundleGoldenCopyVersionOptions extends CallOptions {
+  questions?: string[];
+  overwrite?: boolean;
 }
 
 export class SemcacheError extends Error {
@@ -432,6 +853,7 @@ export class SemcacheError extends Error {
   readonly retryAfterMs?: number;
   readonly region?: string;
   readonly endpoint?: string;
+  readonly code?: string;
 
   constructor(params: {
     kind: ErrorKind;
@@ -442,6 +864,7 @@ export class SemcacheError extends Error {
     retryAfterMs?: number;
     region?: string;
     endpoint?: string;
+    code?: string;
   }) {
     super(
       params.requestId
@@ -457,6 +880,7 @@ export class SemcacheError extends Error {
     this.retryAfterMs = params.retryAfterMs;
     this.region = params.region;
     this.endpoint = params.endpoint;
+    this.code = params.code;
   }
 
   /** Returns `true` when this error is transient and safe to retry for idempotent operations. */

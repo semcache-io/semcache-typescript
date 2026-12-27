@@ -20,6 +20,7 @@ const KID_PREFIX = encoder.encode("semcache.kid.v1\0");
 const ANSWER_KEY_INFO = encoder.encode("semcache.answer.v1");
 const DIGEST_KEY_INFO = encoder.encode("semcache.digest.v1");
 const BUNDLE_VERSION_PREFIX = encoder.encode("semcache.bundle_version.v1\0");
+const BUNDLE_MANIFEST_VERSION_PREFIX = encoder.encode("semcache.bundle_manifest_version.v1\0");
 
 /** Context bound as authenticated associated data for client-side AES-256-GCM encryption. */
 export interface AnswerBinding {
@@ -397,6 +398,41 @@ export async function bundleVersion(
       item.name,
       u64be(item.content.byteLength),
       item.content,
+    );
+  }
+  const combined = concatBytes(chunks);
+  const digest = new Uint8Array(
+    await globalThis.crypto.subtle.digest("SHA-256", asBufferSource(combined)),
+  );
+  return `sha256:${bytesToHex(digest)}`;
+}
+
+/**
+ * Computes a deterministic, order-independent fingerprint (`sha256:<64-hex>`) across a document
+ * manifest list, identical across Semcache SDKs.
+ */
+export async function bundleVersionFromManifest(
+  docs: ReadonlyArray<{ docId?: string; filename: string; hash: string }>,
+): Promise<string> {
+  const normalized = docs.map((d) => {
+    const trimmedDocId = d.docId?.trim();
+    const key = trimmedDocId && trimmedDocId.length > 0 ? trimmedDocId : d.filename.trim();
+    return {
+      key: encoder.encode(key),
+      hash: encoder.encode(d.hash.trim()),
+    };
+  });
+  normalized.sort(
+    (a, b) => compareBytes(a.key, b.key) || compareBytes(a.hash, b.hash),
+  );
+
+  const chunks: Uint8Array[] = [BUNDLE_MANIFEST_VERSION_PREFIX];
+  for (const item of normalized) {
+    chunks.push(
+      u64be(item.key.byteLength),
+      item.key,
+      u64be(item.hash.byteLength),
+      item.hash,
     );
   }
   const combined = concatBytes(chunks);
