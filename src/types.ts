@@ -419,6 +419,7 @@ export interface BundleSummaryRecord {
   pendingVersionCount?: number;
   verifiedEntryCount?: number;
   documents?: DocumentManifestEntry[];
+  metadataRevision?: string;
 }
 
 export interface DiffRequest {

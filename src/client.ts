@@ -263,6 +263,7 @@ interface WireBundleSummaryRecord {
   pending_version_count?: number | null;
   verified_entry_count?: number | null;
   documents?: WireDocumentManifestEntry[] | null;
+  metadata_revision?: string | null;
 }
 
 interface WireBundlesPage {
@@ -1127,6 +1128,9 @@ export class SemcacheClient implements PlumbingClient {
         }
         if (Array.isArray(item.documents)) {
           summary.documents = item.documents.map(parseDocumentManifest);
+        }
+        if (item.metadata_revision != null) {
+          summary.metadataRevision = item.metadata_revision;
         }
         return summary;
       }),
