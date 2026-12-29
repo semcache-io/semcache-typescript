@@ -1,4 +1,4 @@
-import { SemcacheError, type SetRequest } from "./types.js";
+import { SemcacheError, type DeleteRequest, type SetRequest } from "./types.js";
 
 export function validateNonEmptyString(name: string, value: string): string {
   if (typeof value !== "string" || value.trim().length === 0) {
@@ -78,6 +78,22 @@ export function validateTtl(expireInSeconds?: number, expireAt?: Date | string):
   }
 }
 
+export function validateIfRevision(ifRevision: unknown): void {
+  if (ifRevision === undefined) return;
+  if (typeof ifRevision !== "number" || !Number.isSafeInteger(ifRevision) || ifRevision < 1) {
+    throw new SemcacheError({
+      kind: "invalid_input",
+      status: 400,
+      detail: "ifRevision must be a finite integer >= 1",
+      fields: [{ field: "if_revision", message: "must be an integer >= 1" }],
+    });
+  }
+}
+
+export function validateDeleteRequest(req: DeleteRequest): void {
+  validateIfRevision(req.ifRevision);
+}
+
 export function validateSetRequest(req: SetRequest): void {
   if (typeof req.answer !== "string") {
     throw new SemcacheError({
@@ -103,20 +119,7 @@ export function validateSetRequest(req: SetRequest): void {
     });
   }
 
-  if (req.ifRevision !== undefined) {
-    if (
-      typeof req.ifRevision !== "number" ||
-      !Number.isSafeInteger(req.ifRevision) ||
-      req.ifRevision < 1
-    ) {
-      throw new SemcacheError({
-        kind: "invalid_input",
-        status: 400,
-        detail: "ifRevision must be a finite integer >= 1",
-        fields: [{ field: "if_revision", message: "must be an integer >= 1" }],
-      });
-    }
-  }
+  validateIfRevision(req.ifRevision);
 
   if (req.ifMatch !== undefined && req.ifMatch.trim().length === 0) {
     throw new SemcacheError({

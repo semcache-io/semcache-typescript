@@ -94,7 +94,7 @@ import {
   type UpsertBundleMetadataRequest,
   type VersionsRequest,
 } from "./types.js";
-import { validateNonEmptyString, validateSetRequest } from "./validation.js";
+import { validateDeleteRequest, validateNonEmptyString, validateSetRequest } from "./validation.js";
 
 interface WireRegionInfo {
   id: string;
@@ -877,13 +877,17 @@ export class SemcacheClient implements PlumbingClient {
   }
 
   async delete(cacheId: string, req: DeleteRequest, opts?: CallOptions): Promise<DeleteResponse> {
+    validateNonEmptyString("cacheId", cacheId);
+    validateDeleteRequest(req);
     const body: Record<string, unknown> = {
       bundle_id: req.bundleId,
       question: sanitizeQuestion(req.question),
     };
     if (req.bundleVersion !== undefined) body.bundle_version = req.bundleVersion;
+    if (req.ifRevision !== undefined) body.if_revision = req.ifRevision;
+    const isConditional = req.ifRevision !== undefined;
     const wire = await this.postCacheJson<WireDeleteResponse>(cacheId, "delete", body, {
-      retryable: opts?.retry !== false,
+      retryable: opts?.retry !== false && !isConditional,
       idempotencyKey: globalThis.crypto.randomUUID(),
       timeoutMs: opts?.timeoutMs ?? this.callTimeoutMs,
       signal: opts?.signal,

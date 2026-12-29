@@ -837,4 +837,48 @@ describe("@semcache/sdk porcelain handles and getOrSet", () => {
     await Promise.all(bg);
     expect(setCalls).toBe(beforeBg + 1);
   });
+
+  it("should forward optional ifRevision on CacheHandle.delete and BundleHandle.delete", async () => {
+    const cid = "01960000-0000-7000-8000-0000000000ab";
+    const sent: Array<Record<string, unknown>> = [];
+    const client = new SemcacheClient({
+      endpoint: "http://localhost:8080",
+      apiKey: "semc_test",
+      fetch: async (_input, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        sent.push(body);
+        return jsonResp({ cache_id: cid, deleted: body.if_revision !== 7 });
+      },
+    });
+
+    const cache = client.cache(cid);
+    const bundle = cache.bundle("  policy / α  ", " v2 ");
+
+    const unguarded = await bundle.delete("  Refund window?  ");
+    expect(unguarded.deleted).toBe(true);
+    expect(sent[0]).toEqual({
+      bundle_id: "  policy / α  ",
+      bundle_version: " v2 ",
+      question: "  Refund window?  ",
+    });
+    expect("if_revision" in sent[0]!).toBe(false);
+
+    const stale = await bundle.delete("  Refund window?  ", { ifRevision: 7 });
+    expect(stale.deleted).toBe(false);
+    expect(sent[1]).toEqual({
+      bundle_id: "  policy / α  ",
+      bundle_version: " v2 ",
+      question: "  Refund window?  ",
+      if_revision: 7,
+    });
+
+    const ok = await cache.delete({
+      bundleId: "  policy / α  ",
+      bundleVersion: " v2 ",
+      question: "  Refund window?  ",
+      ifRevision: 8,
+    });
+    expect(ok.deleted).toBe(true);
+    expect(sent[2]?.if_revision).toBe(8);
+  });
 });

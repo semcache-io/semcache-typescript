@@ -1656,4 +1656,100 @@ describe("@semcache/sdk plumbing", () => {
     expect(diff.to.reason).toBe("no_match");
     expect(diff.answerChanged).toBeUndefined();
   });
+
+  it("should support guarded delete with ifRevision, reject invalid values, and preserve unguarded callers", async () => {
+    const captured: Array<{ body: Record<string, unknown>; idempotencyKey: string | null }> = [];
+    let return503 = false;
+
+    const client = new SemcacheClient({
+      endpoint: "http://localhost:8080",
+      apiKey: "semc_test",
+      retry: { maxAttempts: 3, initialBackoffMs: 5, maxBackoffMs: 10 },
+      fetch: async (_input, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        const headers = new Headers(init?.headers);
+        captured.push({ body, idempotencyKey: headers.get("idempotency-key") });
+        if (return503) {
+          return new Response(JSON.stringify({ kind: "unavailable", detail: "retry later" }), {
+            status: 503,
+            headers: { "content-type": "application/problem+json" },
+          });
+        }
+        const deleted = body.if_revision !== 99;
+        return jsonResp({ cache_id: CID, deleted });
+      },
+    });
+
+    // Reject invalid ifRevision values before sending any network call.
+    const badRevisions: unknown[] = [
+      0,
+      -1,
+      1.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.MAX_SAFE_INTEGER + 1,
+      null,
+      "2",
+      true,
+    ];
+    for (const bad of badRevisions) {
+      await expect(
+        client.delete(CID, {
+          bundleId: "b1",
+          question: "Q?",
+          ifRevision: bad as number,
+        }),
+      ).rejects.toMatchObject({ kind: "invalid_input", status: 400 });
+    }
+    expect(captured).toHaveLength(0);
+
+    // Unguarded caller omits if_revision and preserves literal Unicode + whitespace IDs.
+    const unguarded = await client.delete(CID, {
+      bundleId: "  café / policy  ",
+      bundleVersion: " v1 / α ",
+      question: "  What is the SLA?  ",
+    });
+    expect(unguarded).toEqual({ cacheId: CID, deleted: true });
+    expect(captured).toHaveLength(1);
+    expect("if_revision" in captured[0]!.body).toBe(false);
+    expect(captured[0]!.body).toEqual({
+      bundle_id: "  café / policy  ",
+      bundle_version: " v1 / α ",
+      question: "  What is the SLA?  ",
+    });
+    expect(captured[0]!.idempotencyKey).toBeTruthy();
+
+    // Guarded delete sends exact safe integer if_revision and returns deleted: false on stale with no unguarded retry.
+    const stale = await client.delete(CID, {
+      bundleId: "  café / policy  ",
+      bundleVersion: " v1 / α ",
+      question: "  What is the SLA?  ",
+      ifRevision: 99,
+    });
+    expect(stale).toEqual({ cacheId: CID, deleted: false });
+    expect(captured).toHaveLength(2);
+    expect(captured[1]!.body).toEqual({
+      bundle_id: "  café / policy  ",
+      bundle_version: " v1 / α ",
+      question: "  What is the SLA?  ",
+      if_revision: 99,
+    });
+
+    // Exact MAX_SAFE_INTEGER is preserved without rounding.
+    const maxSafe = await client.delete(CID, {
+      bundleId: "b1",
+      question: "Q?",
+      ifRevision: Number.MAX_SAFE_INTEGER,
+    });
+    expect(maxSafe.deleted).toBe(true);
+    expect(captured[2]!.body.if_revision).toBe(Number.MAX_SAFE_INTEGER);
+
+    // Guarded delete never retries automatically on transient 503.
+    return503 = true;
+    await expect(
+      client.delete(CID, { bundleId: "b1", question: "Q?", ifRevision: 3 }),
+    ).rejects.toMatchObject({ kind: "unavailable", status: 503 });
+    expect(captured).toHaveLength(4);
+    expect(captured[3]!.body.if_revision).toBe(3);
+  });
 });

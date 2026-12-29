@@ -24,6 +24,7 @@ export {
   unicodeLength,
   type Actor,
   type ActorKind,
+  type BundleDeleteOptions,
   type BundleDiffOptions,
   type BundleGetOptions,
   type BundleGetOrSetOptions,

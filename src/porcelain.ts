@@ -5,6 +5,7 @@ import {
   SemcacheError,
   sanitizeQuestion,
   unicodeLength,
+  type BundleDeleteOptions,
   type BundleDiffOptions,
   type BundleGetOptions,
   type BundleGetOrSetOptions,
@@ -1075,12 +1076,13 @@ export class BundleHandle {
     );
   }
 
-  delete(question: string, opts?: CallOptions): Promise<DeleteResponse> {
+  delete(question: string, opts?: BundleDeleteOptions): Promise<DeleteResponse> {
     return this.cache.delete(
       {
         bundleId: this.bundleId,
         bundleVersion: this.bundleVersion,
         question,
+        ifRevision: opts?.ifRevision,
       },
       opts,
     );

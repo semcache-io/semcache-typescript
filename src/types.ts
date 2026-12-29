@@ -295,6 +295,8 @@ export interface DeleteRequest {
   bundleId: string;
   bundleVersion?: string;
   question: string;
+  /** Optional optimistic-concurrency guard (`>= 1`). Deletes only if the live revision matches. */
+  ifRevision?: number;
 }
 
 export interface DeleteResponse {
@@ -754,6 +756,11 @@ export interface BundleSetOptions extends CallOptions {
   expireAt?: Date | string;
   provenance?: EntryProvenance;
   documents?: DocumentManifestEntry[];
+}
+
+export interface BundleDeleteOptions extends CallOptions {
+  /** Optional optimistic-concurrency guard (`>= 1`). Deletes only if the live revision matches. */
+  ifRevision?: number;
 }
 
 export interface BundleGetOrSetOptions extends GetOrSetOptions {

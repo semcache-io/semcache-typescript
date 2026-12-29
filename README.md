@@ -188,6 +188,9 @@ for await (const ver of bundleV2.iterVersions()) {
   console.log(ver.bundleVersion, ver.firstSeenAt);
 }
 
+// Delete only a reviewed entry revision (returns { deleted: false } if stale):
+const del = await bundleV2.delete("What is the refund window?", { ifRevision: 2 });
+
 // Batch-delete multiple bundles with bounded concurrency:
 const deletions = await cache.deleteBundles(["old-doc-1", "old-doc-2"], {
   concurrency: 4,
