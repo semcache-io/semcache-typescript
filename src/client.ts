@@ -1014,7 +1014,7 @@ export class SemcacheClient implements PlumbingClient {
     if (req.consistent) body.consistent = true;
 
     const wire = await this.postCacheJson<WireListEntriesResponse>(cacheId, "entries", body, {
-      retryable: true,
+      retryable: opts?.retry !== false,
       timeoutMs: opts?.timeoutMs ?? this.callTimeoutMs,
       signal: opts?.signal,
     });
@@ -1107,7 +1107,7 @@ export class SemcacheClient implements PlumbingClient {
     if (req.consistent) body.consistent = true;
 
     const wire = await this.postCacheJson<WireBundlesPage>(cacheId, "bundles", body, {
-      retryable: true,
+      retryable: opts?.retry !== false,
       timeoutMs: opts?.timeoutMs ?? this.callTimeoutMs,
       signal: opts?.signal,
     });

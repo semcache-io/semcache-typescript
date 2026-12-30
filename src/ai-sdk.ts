@@ -614,14 +614,28 @@ export function semcacheMiddleware<TSpec extends SemcacheMiddlewareSpecVersion =
       suffixParts.length > 0 ? `${baseVersion}|${suffixParts.join("|")}` : baseVersion;
 
     const mode = validateCacheMode(resolved?.mode ?? providerOpts?.mode ?? defaultMode);
-    const expireAt = resolved?.expireAt ?? providerOpts?.expireAt;
-    const expireInSeconds =
-      expireAt !== undefined
-        ? undefined
-        : (resolved?.expireInSeconds ?? providerOpts?.expireInSeconds ?? defaultExpireInSeconds);
-
+    let expireAt: Date | string | undefined;
+    let expireInSeconds: number | undefined;
     let ttlError: SemcacheError | undefined;
     try {
+      if (resolved) {
+        validateTtl(resolved.expireInSeconds, resolved.expireAt);
+      }
+      if (providerOpts) {
+        validateTtl(providerOpts.expireInSeconds, providerOpts.expireAt);
+      }
+      if (resolved?.expireAt !== undefined || resolved?.expireInSeconds !== undefined) {
+        expireAt = resolved.expireAt;
+        expireInSeconds = resolved.expireInSeconds;
+      } else if (
+        providerOpts?.expireAt !== undefined ||
+        providerOpts?.expireInSeconds !== undefined
+      ) {
+        expireAt = providerOpts.expireAt;
+        expireInSeconds = providerOpts.expireInSeconds;
+      } else {
+        expireInSeconds = defaultExpireInSeconds;
+      }
       validateTtl(expireInSeconds, expireAt);
     } catch (err) {
       if (mode === "observe") {
