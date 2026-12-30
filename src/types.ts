@@ -289,6 +289,7 @@ export interface SetResponse {
   stored: boolean;
   etag?: string;
   revision?: number;
+  bundleVersion?: string;
 }
 
 export interface DeleteRequest {

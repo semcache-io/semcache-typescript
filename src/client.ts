@@ -181,6 +181,7 @@ interface WireSetResponse {
   stored: boolean;
   etag?: string | null;
   revision?: number | null;
+  bundle_version?: string | null;
 }
 
 interface WireDeleteResponse {
@@ -873,6 +874,7 @@ export class SemcacheClient implements PlumbingClient {
       stored: wire.stored,
       etag: wire.etag ?? undefined,
       revision: wire.revision ?? undefined,
+      bundleVersion: wire.bundle_version ?? undefined,
     };
   }
 
