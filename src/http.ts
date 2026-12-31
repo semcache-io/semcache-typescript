@@ -61,7 +61,7 @@ const REGION_SLUG_RE = /^[a-z][a-z0-9-]*[a-z0-9]$/;
 const TRUSTED_REGION_APEXES = ["api.semcache.io", "api.staging.semcache.io"] as const;
 const LOOPBACK_IPV4_RE = /^127\.(?:\d{1,3}\.){2}\d{1,3}$/;
 
-export const DEFAULT_USER_AGENT = "@semcache/sdk/0.4.0";
+export const DEFAULT_USER_AGENT = "@semcache/sdk/0.4.1";
 
 function isBrowserRuntime(): boolean {
   return typeof globalThis === "object" && "window" in globalThis && "document" in globalThis;

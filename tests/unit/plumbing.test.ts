@@ -1566,7 +1566,7 @@ describe("@semcache/sdk plumbing", () => {
       { timeoutMs: 250.75, keyring: otherRing },
     );
     expect(seenQuestions[0]).toBe("What is Q?\n\t");
-    expect(seenUserAgents[0]).toBe("@semcache/sdk/0.4.0");
+    expect(seenUserAgents[0]).toBe("@semcache/sdk/0.4.1");
     expect(gotWrongKey.candidates).toEqual([]);
     expect(gotWrongKey.undecryptableCount).toBe(1);
 
