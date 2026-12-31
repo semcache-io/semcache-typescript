@@ -9,7 +9,7 @@ Official zero-dependency TypeScript SDK for [Semcache](https://semcache.io) — 
 - **Zero runtime dependencies** — built on standard Web `fetch`, `AbortSignal`, `ReadableStream`, and WebCrypto (`crypto.subtle`). Works in Node.js (>= 22), edge runtimes, and modern browsers.
 - **Ergonomic Porcelain handles** — bind your `cacheId`, `bundleId`, `bundleVersion`, default TTL, `mode` (`"active"` or `"observe"`), and encryption keyring once with `client.cache(...).bundle(...)`.
 - **Vercel AI SDK middleware (`@semcache/sdk/ai-sdk`)** — zero-dependency `wrapLanguageModel` middleware supporting AI SDK v7 (`v4`) and v6 (`v3`), streaming, structured JSON outputs, and shadow mode.
-- **Full Plumbing API** — direct typed access to all 9 Semcache HTTP endpoints with automatic retries, bounded timeouts, and client-side validation.
+- **Full Plumbing API** — direct typed access to core cache, bundle metadata, and Golden Lock HTTP endpoints with automatic retries, bounded timeouts, and client-side validation.
 - **Client-side AES-256-GCM encryption** — encrypt answers locally before they leave your application with seamless key rotation.
 
 ## Install
@@ -274,7 +274,7 @@ if (!outcome.hit && outcome.degraded) {
 
 ## Plumbing API
 
-`SemcacheClient` exposes direct methods for all 9 public endpoints when you want explicit control over every request:
+`SemcacheClient` exposes direct typed methods for core cache, bundle metadata, and Golden Lock endpoints when you want explicit control over every request:
 
 | Method | Endpoint |
 | --- | --- |
@@ -283,10 +283,13 @@ if (!outcome.hit && outcome.degraded) {
 | `client.set(cacheId, req, opts?)` | `POST /v1/caches/{cache_id}/set` |
 | `client.delete(cacheId, req, opts?)` | `POST /v1/caches/{cache_id}/delete` |
 | `client.deleteBundle(cacheId, bundleId, opts?)` | `POST /v1/caches/{cache_id}/delete-bundle` |
+| `client.deleteVersion(cacheId, req, opts?)` | `POST /v1/caches/{cache_id}/delete-version` |
 | `client.diff(cacheId, req, opts?)` | `POST /v1/caches/{cache_id}/diff` |
 | `client.listEntries(cacheId, req?, opts?)` | `POST /v1/caches/{cache_id}/entries` |
 | `client.listBundles(cacheId, req?, opts?)` | `POST /v1/caches/{cache_id}/bundles` |
 | `client.bundleVersions(cacheId, req, opts?)` | `POST /v1/caches/{cache_id}/versions` |
+| `client.upsertBundleMetadata(cacheId, req, opts?)` | `POST /v1/caches/{cache_id}/bundles/metadata` |
+| `client.goldenLock`, `goldenApprove`, `goldenUnlock`, `goldenFreeze`, `goldenUnfreeze`, `goldenStatus`, `goldenList`, `goldenReview`, `goldenHistory`, `goldenCopyVersion` | `/v1/caches/{cache_id}/golden-lock/*` |
 
 Client-side auto-pagination (`iterEntries`, `iterBundles`, `iterBundleVersions`), `deleteBundles`, and `getOrSet` are also available directly on `SemcacheClient`.
 

@@ -415,18 +415,60 @@ export function extractQuestionFromPrompt(
 
 function readProviderOptions(params: AiSdkCallOptions): SemcacheProviderOptions | undefined {
   const raw = params.providerOptions?.semcache as Record<string, unknown> | undefined;
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+  if (raw === undefined) {
     return undefined;
   }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new SemcacheError({
+      kind: "invalid_input",
+      status: 400,
+      detail: "providerOptions.semcache must be a plain object",
+      fields: [{ field: "providerOptions.semcache", message: "must be an object" }],
+    });
+  }
+  function failField(field: string, expected: string): never {
+    throw new SemcacheError({
+      kind: "invalid_input",
+      status: 400,
+      detail: `providerOptions.semcache.${field} must be ${expected}`,
+      fields: [{ field: `providerOptions.semcache.${field}`, message: `must be ${expected}` }],
+    });
+  }
   const out: SemcacheProviderOptions = {};
-  if (typeof raw.bundleId === "string") out.bundleId = raw.bundleId;
-  if (typeof raw.bundleVersion === "string") out.bundleVersion = raw.bundleVersion;
-  if (typeof raw.question === "string") out.question = raw.question;
-  if (typeof raw.cacheable === "boolean") out.cacheable = raw.cacheable;
-  if (raw.mode === "active" || raw.mode === "observe") out.mode = raw.mode;
-  if (typeof raw.expireInSeconds === "number") out.expireInSeconds = raw.expireInSeconds;
-  if (typeof raw.expireAt === "string") out.expireAt = raw.expireAt;
-  if (typeof raw.consistent === "boolean") out.consistent = raw.consistent;
+  if (raw.bundleId !== undefined) {
+    if (typeof raw.bundleId !== "string") failField("bundleId", "a string");
+    out.bundleId = raw.bundleId;
+  }
+  if (raw.bundleVersion !== undefined) {
+    if (typeof raw.bundleVersion !== "string") failField("bundleVersion", "a string");
+    out.bundleVersion = raw.bundleVersion;
+  }
+  if (raw.question !== undefined) {
+    if (typeof raw.question !== "string") failField("question", "a string");
+    out.question = raw.question;
+  }
+  if (raw.cacheable !== undefined) {
+    if (typeof raw.cacheable !== "boolean") failField("cacheable", "a boolean");
+    out.cacheable = raw.cacheable;
+  }
+  if (raw.mode !== undefined) {
+    if (raw.mode !== "active" && raw.mode !== "observe") {
+      failField("mode", '"active" or "observe"');
+    }
+    out.mode = raw.mode;
+  }
+  if (raw.expireInSeconds !== undefined) {
+    if (typeof raw.expireInSeconds !== "number") failField("expireInSeconds", "a number");
+    out.expireInSeconds = raw.expireInSeconds;
+  }
+  if (raw.expireAt !== undefined) {
+    if (typeof raw.expireAt !== "string") failField("expireAt", "an ISO-8601 string");
+    out.expireAt = raw.expireAt;
+  }
+  if (raw.consistent !== undefined) {
+    if (typeof raw.consistent !== "boolean") failField("consistent", "a boolean");
+    out.consistent = raw.consistent;
+  }
   return out;
 }
 
@@ -512,6 +554,7 @@ function createCachedTextStream(params: {
 interface EffectiveCallContext {
   bundleId: string;
   bundleVersion: string;
+  requestBundleVersion?: string;
   question: string;
   autoExtracted: boolean;
   hasStrictFormatOrTools: boolean;
@@ -591,11 +634,9 @@ export function semcacheMiddleware<TSpec extends SemcacheMiddlewareSpecVersion =
       }
     }
 
-    const baseVersion =
-      resolved?.bundleVersion ??
-      providerOpts?.bundleVersion ??
-      defaultBundleVersion ??
-      DEFAULT_BUNDLE_VERSION;
+    const explicitBaseVersion =
+      resolved?.bundleVersion ?? providerOpts?.bundleVersion ?? defaultBundleVersion;
+    const baseVersion = explicitBaseVersion ?? DEFAULT_BUNDLE_VERSION;
 
     const suffixParts: string[] = [];
     if (options.scopeByModel) {
@@ -627,8 +668,13 @@ export function semcacheMiddleware<TSpec extends SemcacheMiddlewareSpecVersion =
     }
     const hasStrictFormatOrTools = hasJsonFormat || hasTools || hasStopSequences;
 
-    const bundleVersion =
-      suffixParts.length > 0 ? `${baseVersion}|${suffixParts.join("|")}` : baseVersion;
+    // Omit bundle_version on the wire when neither an explicit version nor scoping suffixes
+    // exist, so Answer Store auto-versioning (Golden Lock / open draft) works cleanly (BB-284).
+    const requestBundleVersion =
+      suffixParts.length > 0
+        ? `${baseVersion}|${suffixParts.join("|")}`
+        : explicitBaseVersion;
+    const bundleVersion = requestBundleVersion ?? DEFAULT_BUNDLE_VERSION;
 
     const mode = validateCacheMode(resolved?.mode ?? providerOpts?.mode ?? defaultMode);
     let expireAt: Date | string | undefined;
@@ -665,6 +711,7 @@ export function semcacheMiddleware<TSpec extends SemcacheMiddlewareSpecVersion =
     return {
       bundleId,
       bundleVersion,
+      requestBundleVersion,
       question,
       autoExtracted,
       hasStrictFormatOrTools,
@@ -696,7 +743,7 @@ export function semcacheMiddleware<TSpec extends SemcacheMiddlewareSpecVersion =
       const res = await cacheHandle.get(
         {
           bundleId: ctx.bundleId,
-          bundleVersion: ctx.bundleVersion,
+          bundleVersion: ctx.requestBundleVersion,
           question: ctx.question,
           k: 1,
           consistent: ctx.consistent,
@@ -734,7 +781,13 @@ export function semcacheMiddleware<TSpec extends SemcacheMiddlewareSpecVersion =
     ctx: EffectiveCallContext,
     answer: string,
     signal?: AbortSignal,
-  ): Promise<{ stored: boolean; etag?: string; revision?: number; storeError?: SemcacheError }> {
+  ): Promise<{
+    stored: boolean;
+    etag?: string;
+    revision?: number;
+    bundleVersion?: string;
+    storeError?: SemcacheError;
+  }> {
     if (ctx.ttlError) {
       return { stored: false, storeError: ctx.ttlError };
     }
@@ -742,7 +795,7 @@ export function semcacheMiddleware<TSpec extends SemcacheMiddlewareSpecVersion =
       const setRes = await cacheHandle.set(
         {
           bundleId: ctx.bundleId,
-          bundleVersion: ctx.bundleVersion,
+          bundleVersion: ctx.requestBundleVersion,
           question: ctx.question,
           answer,
           expireInSeconds: ctx.expireInSeconds,
@@ -754,6 +807,7 @@ export function semcacheMiddleware<TSpec extends SemcacheMiddlewareSpecVersion =
         stored: setRes.stored,
         etag: setRes.etag,
         revision: setRes.revision,
+        bundleVersion: setRes.bundleVersion,
       };
     } catch (err) {
       return {
@@ -871,7 +925,7 @@ export function semcacheMiddleware<TSpec extends SemcacheMiddlewareSpecVersion =
     const event: ObserveEvent = {
       cacheId: cacheHandle.cacheId,
       bundleId: params.ctx.bundleId,
-      bundleVersion: params.ctx.bundleVersion,
+      bundleVersion: storedRes.bundleVersion ?? params.ctx.bundleVersion,
       question: params.ctx.question,
       hit: false,
       liveAnswer: params.liveText,
@@ -945,7 +999,7 @@ export function semcacheMiddleware<TSpec extends SemcacheMiddlewareSpecVersion =
         const res = await cacheHandle.get(
           {
             bundleId: ctx.bundleId,
-            bundleVersion: ctx.bundleVersion,
+            bundleVersion: ctx.requestBundleVersion,
             question: ctx.question,
             k: 1,
             consistent: ctx.consistent,
@@ -1047,7 +1101,7 @@ export function semcacheMiddleware<TSpec extends SemcacheMiddlewareSpecVersion =
         await safeInvoke(options.onMiss, {
           cacheId: cacheHandle.cacheId,
           bundleId: ctx.bundleId,
-          bundleVersion: ctx.bundleVersion,
+          bundleVersion: storedRes.bundleVersion ?? ctx.bundleVersion,
           question: ctx.question,
           answer: extracted.text,
           stored: storedRes.stored,
@@ -1093,7 +1147,7 @@ export function semcacheMiddleware<TSpec extends SemcacheMiddlewareSpecVersion =
           const res = await cacheHandle.get(
             {
               bundleId: ctx.bundleId,
-              bundleVersion: ctx.bundleVersion,
+              bundleVersion: ctx.requestBundleVersion,
               question: ctx.question,
               k: 1,
               consistent: ctx.consistent,
@@ -1263,7 +1317,7 @@ export function semcacheMiddleware<TSpec extends SemcacheMiddlewareSpecVersion =
             await safeInvoke(options.onMiss, {
               cacheId: cacheHandle.cacheId,
               bundleId: ctx.bundleId,
-              bundleVersion: ctx.bundleVersion,
+              bundleVersion: storedRes.bundleVersion ?? ctx.bundleVersion,
               question: ctx.question,
               answer: liveText,
               stored: storedRes.stored,

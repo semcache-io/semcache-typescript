@@ -641,6 +641,17 @@ export class SemcacheClient implements PlumbingClient {
 
   constructor(options: ClientOptions = {}) {
     this.baseUrl = resolveEndpoint(options);
+    if (options.apiKey !== undefined) {
+      if (options.apiKey.length === 0 || /[^\x21-\x7E]/.test(options.apiKey)) {
+        throw new SemcacheError({
+          kind: "invalid_input",
+          status: 400,
+          detail:
+            "apiKey must contain only visible ASCII characters (no whitespace or control characters)",
+          fields: [{ field: "apiKey", message: "contains invalid characters" }],
+        });
+      }
+    }
     this.apiKey = options.apiKey;
     this.userAgent = options.userAgent;
     this.keyring = options.keyring;

@@ -396,6 +396,7 @@ export async function runGetOrSet(params: {
         },
         {
           timeoutMs: lookupTimeoutMs,
+          retry: opts?.retry,
           signal,
           keyring: opts?.keyring,
         },
@@ -595,6 +596,7 @@ export async function runGetOrSet(params: {
       },
       {
         timeoutMs: lookupTimeoutMs,
+        retry: opts?.retry,
         signal,
         keyring: opts?.keyring,
       },

@@ -212,10 +212,27 @@ async function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> 
     const timer = setTimeout(() => {
       signal?.removeEventListener("abort", onAbort);
       resolve();
-    }, ms);
+    }, Math.min(MAX_TIMER_MS, Math.max(0, Math.ceil(ms))));
     signal?.addEventListener("abort", onAbort, { once: true });
   });
 }
+
+const MAX_TIMER_MS = 2_147_483_647;
+
+const VALID_ERROR_KINDS: ReadonlySet<string> = new Set<ErrorKind>([
+  "invalid_input",
+  "unauthorized",
+  "forbidden",
+  "not_found",
+  "method_not_allowed",
+  "conflict",
+  "payload_too_large",
+  "wrong_region",
+  "rate_limited",
+  "unavailable",
+  "deadline_exceeded",
+  "internal",
+]);
 
 async function decodeErrorResponse(resp: Response): Promise<SemcacheError> {
   const status = resp.status;
@@ -236,9 +253,10 @@ async function decodeErrorResponse(resp: Response): Promise<SemcacheError> {
   if (contentType.includes("json")) {
     try {
       const body = (await resp.json()) as Record<string, unknown>;
-      const kind = (typeof body.kind === "string"
-        ? body.kind
-        : STATUS_TO_KIND[status] ?? "internal") as ErrorKind;
+      const kind: ErrorKind =
+        typeof body.kind === "string" && VALID_ERROR_KINDS.has(body.kind)
+          ? (body.kind as ErrorKind)
+          : STATUS_TO_KIND[status] ?? "internal";
       const detail =
         typeof body.detail === "string"
           ? body.detail
@@ -342,7 +360,9 @@ export async function requestJson<T>(params: {
       });
     }
 
-    const timeoutSignal = AbortSignal.timeout(Math.max(1, Math.ceil(remaining)));
+    const timeoutSignal = AbortSignal.timeout(
+      Math.min(MAX_TIMER_MS, Math.max(1, Math.ceil(remaining))),
+    );
     const combinedSignal = params.signal
       ? AbortSignal.any([params.signal, timeoutSignal])
       : timeoutSignal;
@@ -376,8 +396,11 @@ export async function requestJson<T>(params: {
       }
       const resp = await params.fetchImpl(`${activeBaseUrl}${params.path}`, init);
       if (resp.ok) {
+        // Read response body outside JSON-parse try/catch so mid-body socket drops
+        // fall into the outer transport catch (retryable 503) instead of 500 (BB-291).
+        const rawText = await resp.text();
         try {
-          const decoded = (await resp.json()) as unknown;
+          const decoded = JSON.parse(rawText) as unknown;
           if (decoded === null || typeof decoded !== "object" || Array.isArray(decoded)) {
             throw new SemcacheError({
               kind: "internal",
@@ -389,9 +412,6 @@ export async function requestJson<T>(params: {
           return decoded as T;
         } catch (decodeErr) {
           if (decodeErr instanceof SemcacheError) {
-            throw decodeErr;
-          }
-          if (params.signal?.aborted || timeoutSignal.aborted) {
             throw decodeErr;
           }
           throw new SemcacheError({
@@ -420,10 +440,14 @@ export async function requestJson<T>(params: {
       const isTimeout =
         timeoutSignal.aborted ||
         (caught instanceof Error && (caught.name === "TimeoutError" || caught.name === "AbortError"));
+      let detail = caught instanceof Error ? caught.message : String(caught);
+      if (params.apiKey && detail.includes(params.apiKey)) {
+        detail = detail.split(params.apiKey).join("[REDACTED]");
+      }
       err = new SemcacheError({
         kind: isTimeout ? "deadline_exceeded" : "unavailable",
         status: isTimeout ? 504 : 503,
-        detail: caught instanceof Error ? caught.message : String(caught),
+        detail,
       });
     }
 
