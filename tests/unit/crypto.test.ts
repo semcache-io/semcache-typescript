@@ -240,6 +240,22 @@ describe("@semcache/sdk crypto", () => {
       { filename: "合同/条款-b.pdf", hash: "sha256:222" },
     ]);
     expect(utf8A).toBe(utf8B);
+
+    // Cross-SDK canonical ASCII-only whitespace trimming vector (preserves U+FEFF, U+0085, U+001F)
+    const canonical = await bundleVersionFromManifest([
+      { filename: " \t\ufeffa.pdf\u0085\r\n ", hash: " \x1fsha256:123\v\f " },
+    ]);
+    expect(canonical).toBe(
+      "sha256:a7857e1343569aaf98c90b9c4f51778f5906d23794cf014b5731fc80e97331be",
+    );
+
+    // Empty document keys or hashes are rejected cleanly
+    await expect(
+      bundleVersionFromManifest([{ docId: "   ", filename: "\t\r\n", hash: "sha256:1" }]),
+    ).rejects.toThrow(/non-empty docId or filename/i);
+    await expect(
+      bundleVersionFromManifest([{ filename: "a.pdf", hash: " \v\f " }]),
+    ).rejects.toThrow(/hash must not be empty/i);
   });
 
   it("should reject invalid key lengths, UUIDs, salts, nonces, short/unknown payloads, and unknown key IDs", async () => {

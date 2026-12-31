@@ -407,6 +407,11 @@ export async function bundleVersion(
   return `sha256:${bytesToHex(digest)}`;
 }
 
+function trimAsciiWhitespace(value: string): string {
+  // Trim strictly ASCII whitespace so manifest hashes agree across JS, Python, Go, and Rust (BB-307).
+  return value.replace(/^[ \t\n\r\v\f]+|[ \t\n\r\v\f]+$/g, "");
+}
+
 /**
  * Computes a deterministic, order-independent fingerprint (`sha256:<64-hex>`) across a document
  * manifest list, identical across Semcache SDKs.
@@ -414,12 +419,19 @@ export async function bundleVersion(
 export async function bundleVersionFromManifest(
   docs: ReadonlyArray<{ docId?: string; filename: string; hash: string }>,
 ): Promise<string> {
-  const normalized = docs.map((d) => {
-    const trimmedDocId = d.docId?.trim();
-    const key = trimmedDocId && trimmedDocId.length > 0 ? trimmedDocId : d.filename.trim();
+  const normalized = docs.map((d, idx) => {
+    const trimmedDocId = d.docId !== undefined ? trimAsciiWhitespace(d.docId) : "";
+    const key = trimmedDocId.length > 0 ? trimmedDocId : trimAsciiWhitespace(d.filename);
+    if (!key) {
+      throw new Error(`document[${idx}] must have non-empty docId or filename`);
+    }
+    const hash = trimAsciiWhitespace(d.hash);
+    if (!hash) {
+      throw new Error(`document[${idx}].hash must not be empty`);
+    }
     return {
       key: encoder.encode(key),
-      hash: encoder.encode(d.hash.trim()),
+      hash: encoder.encode(hash),
     };
   });
   normalized.sort(
