@@ -832,4 +832,199 @@ describe("@semcache/sdk/ai-sdk Vercel AI SDK middleware", () => {
       }),
     ).rejects.toMatchObject({ name: "AbortError" });
   });
+
+  it("should isolate stopSequences, reject mismatched Golden-Locked JSON/tools hits, report servedBundleVersion, survive throwing waitUntil, and skip overwriting undecryptable entries", async () => {
+    const seenGets: Array<Record<string, unknown>> = [];
+    const seenSets: Array<Record<string, unknown>> = [];
+    let mockMode: "locked_plain" | "normal" | "undecryptable" = "locked_plain";
+
+    const ringA = new Keyring(Keyring.generateKey());
+    const ringB = new Keyring(Keyring.generateKey());
+    let cipherA = "";
+    const seedClient = new SemcacheClient({
+      endpoint: "http://localhost:8080",
+      keyring: ringA,
+      fetch: async (_input, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        cipherA = String(body.answer);
+        return jsonResp({ cache_id: CACHE_ID, stored: true, etag: "aa".repeat(32), revision: 1 });
+      },
+    });
+    await seedClient.cache(CACHE_ID).bundle("enc", "v1").set("Secret?", "sealed-A");
+
+    const store = new Map<string, string>();
+    const client = new SemcacheClient({
+      endpoint: "http://localhost:8080",
+      fetch: async (input, init) => {
+        const op = String(input).split("/").pop()!;
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        if (op === "set") {
+          seenSets.push(body);
+          store.set(`${body.bundle_id}:${body.bundle_version}`, String(body.answer));
+          return jsonResp({ cache_id: CACHE_ID, stored: true, etag: "ee".repeat(32), revision: 1 });
+        }
+        seenGets.push(body);
+        if (mockMode === "locked_plain") {
+          return jsonResp({
+            cache_id: CACHE_ID,
+            encrypted: false,
+            served_bundle_id: String(body.bundle_id),
+            served_bundle_version: "v1",
+            golden_lock: { golden_version: "v1", bypassed: false },
+            candidates: [
+              {
+                question: String(body.question),
+                answer: "Plain text golden answer",
+                etag: "11".repeat(32),
+                revision: 1,
+                probability: 1,
+                matched_by: "exact_text",
+              },
+            ],
+          });
+        }
+        const hit = store.get(`${body.bundle_id}:${body.bundle_version}`);
+        if (hit) {
+          return jsonResp({
+            cache_id: CACHE_ID,
+            encrypted: false,
+            served_bundle_version: String(body.bundle_version),
+            candidates: [
+              {
+                question: String(body.question),
+                answer: hit,
+                etag: "22".repeat(32),
+                revision: 1,
+                probability: 1,
+                matched_by: "exact_text",
+              },
+            ],
+          });
+        }
+        return jsonResp({ cache_id: CACHE_ID, encrypted: false, candidates: [], reason: "no_entries" });
+      },
+    });
+
+    const hits: SemcacheAiSdkHitEvent[] = [];
+    const misses: SemcacheAiSdkMissEvent[] = [];
+    const { model, generateCalls } = createFakeModel({
+      generateImpl: async (_call, idx) => ({
+        content: [{ type: "text", text: `{"step":${idx}}` }],
+        finishReason: { unified: "stop", raw: "stop" },
+        usage: {
+          inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 },
+          outputTokens: { total: 10, text: 10, reasoning: 0 },
+        },
+        warnings: [],
+      }),
+    });
+
+    const wrapped = wrapLanguageModel({
+      model,
+      middleware: semcacheMiddleware({
+        cache: client.cache(CACHE_ID).bundle("locked-b", "v2"),
+        onHit: (e) => {
+          hits.push(e);
+        },
+        onMiss: (e) => {
+          misses.push(e);
+        },
+      }),
+    });
+
+    // BB-063: Plain-text Golden-Locked hit reports servedBundleVersion ("v1"), NOT requested ("v2").
+    const plainRes = await generateText({ model: wrapped, prompt: "Refund?" });
+    expect(plainRes.text).toBe("Plain text golden answer");
+    expect(hits.at(-1)?.bundleVersion).toBe("v1");
+    expect((plainRes.providerMetadata?.semcache as Record<string, unknown>)?.bundleVersion).toBe("v1");
+    expect(generateCalls).toHaveLength(0);
+
+    // BB-063: JSON output call against plain-text Golden-Locked v1 MUST miss and call model (not throw).
+    const jsonRes = await wrapped.doGenerate({
+      prompt: [{ role: "user", content: [{ type: "text", text: "Refund?" }] }],
+      responseFormat: { type: "json" },
+    });
+    expect(jsonRes.content[0]?.type === "text" && jsonRes.content[0].text).toBe('{"step":1}');
+    expect(generateCalls).toHaveLength(1);
+    expect(misses.at(-1)?.skippedReason).toBe("version_mismatch_locked");
+    expect(seenSets).toHaveLength(0);
+
+    // BB-070: stopSequences isolates version suffix so cut answers are not served to calls without stopSequences.
+    mockMode = "normal";
+    const stopWrapped = wrapLanguageModel({
+      model,
+      middleware: semcacheMiddleware({
+        cache: client.cache(CACHE_ID).bundle("stop-b", "v1"),
+      }),
+    });
+    await stopWrapped.doGenerate({
+      prompt: [{ role: "user", content: [{ type: "text", text: "Steps?" }] }],
+      stopSequences: ["Step two:"],
+    });
+    const stopVersion = String(seenSets.at(-1)?.bundle_version ?? "");
+    expect(stopVersion).toContain("|stop=");
+    await stopWrapped.doGenerate({
+      prompt: [{ role: "user", content: [{ type: "text", text: "Steps?" }] }],
+    });
+    const plainVersion = String(seenSets.at(-1)?.bundle_version ?? "");
+    expect(plainVersion).toBe("v1");
+    expect(generateCalls).toHaveLength(3);
+
+    // BB-064: Throwing waitUntil in middleware never discards the paid generateText answer.
+    const throwWrapped = wrapLanguageModel({
+      model,
+      middleware: semcacheMiddleware({
+        cache: client.cache(CACHE_ID).bundle("throw-wu", "v1"),
+        waitUntil: () => {
+          throw new Error("waitUntil closed");
+        },
+      }),
+    });
+    const resAfterThrow = await generateText({ model: throwWrapped, prompt: "Paid?" });
+    expect(resAfterThrow.text).toBe('{"step":4}');
+
+    // BB-065: Undecryptable candidate in middleware must NOT overwrite ciphertext.
+    let encSetCalls = 0;
+    const encMisses: SemcacheAiSdkMissEvent[] = [];
+    const wrongKeyClient = new SemcacheClient({
+      endpoint: "http://localhost:8080",
+      keyring: ringB,
+      fetch: async (input) => {
+        const op = String(input).split("/").pop()!;
+        if (op === "set") {
+          encSetCalls++;
+          return jsonResp({ cache_id: CACHE_ID, stored: true, etag: "ff".repeat(32), revision: 2 });
+        }
+        return jsonResp({
+          cache_id: CACHE_ID,
+          encrypted: true,
+          candidates: [
+            {
+              question: "Secret?",
+              answer: cipherA,
+              etag: "aa".repeat(32),
+              revision: 1,
+              probability: 1,
+              matched_by: "exact_text",
+            },
+          ],
+        });
+      },
+    });
+    const encWrapped = wrapLanguageModel({
+      model,
+      middleware: semcacheMiddleware({
+        cache: wrongKeyClient.cache(CACHE_ID).bundle("enc", "v1"),
+        onMiss: (e) => {
+          encMisses.push(e);
+        },
+      }),
+    });
+    const encRes = await generateText({ model: encWrapped, prompt: "Secret?" });
+    expect(encRes.text).toBe('{"step":5}');
+    expect(encSetCalls).toBe(0);
+    expect(encMisses.at(-1)?.degraded).toBe(true);
+    expect(encMisses.at(-1)?.undecryptableCount).toBe(1);
+    expect(encMisses.at(-1)?.skippedReason).toBe("undecryptable_match");
+  });
 });

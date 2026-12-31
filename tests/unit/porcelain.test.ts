@@ -881,4 +881,126 @@ describe("@semcache/sdk porcelain handles and getOrSet", () => {
     expect(ok.deleted).toBe(true);
     expect(sent[2]?.if_revision).toBe(8);
   });
+
+  it("should survive a throwing waitUntil hook without losing produced answers (BB-064)", async () => {
+    let setCalls = 0;
+    const client = new SemcacheClient({
+      endpoint: "http://localhost:8080",
+      fetch: async (input) => {
+        const op = String(input).split("/").pop()!;
+        if (op === "get") {
+          return jsonResp({ cache_id: CID_A, encrypted: false, candidates: [], reason: "no_entries" });
+        }
+        setCalls++;
+        return jsonResp({ cache_id: CID_A, stored: true, etag: "e1", revision: 1 });
+      },
+    });
+    const throwingWaitUntil = () => {
+      throw new Error("after() called outside request scope");
+    };
+    const bundle = client.cache(CID_A).bundle("docs", "v1");
+
+    const active = await bundle.getOrSet(
+      "Q1?",
+      async () => ({ answer: "paid-active" }),
+      { waitUntil: throwingWaitUntil },
+    );
+    expect(active.answer).toBe("paid-active");
+
+    const observed = await bundle.getOrSet(
+      "Q2?",
+      async () => ({ answer: "paid-observe" }),
+      { mode: "observe", waitUntil: throwingWaitUntil },
+    );
+    expect(observed.answer).toBe("paid-observe");
+
+    const tooLong = await bundle.getOrSet(
+      "x".repeat(4097),
+      async () => ({ answer: "paid-long" }),
+      { mode: "observe", waitUntil: throwingWaitUntil },
+    );
+    expect(tooLong.answer).toBe("paid-long");
+
+    // Allow detached promises to settle without unhandled rejections.
+    await new Promise((r) => setTimeout(r, 20));
+    expect(setCalls).toBeGreaterThanOrEqual(1);
+  });
+
+  it("should report undecryptable matches and never overwrite existing encrypted entries (BB-065)", async () => {
+    const ringA = new Keyring(Keyring.generateKey());
+    const ringB = new Keyring(Keyring.generateKey());
+    let storedCipher = "";
+    let setCalls = 0;
+
+    const clientA = new SemcacheClient({
+      endpoint: "http://localhost:8080",
+      keyring: ringA,
+      fetch: async (input, init) => {
+        const op = String(input).split("/").pop()!;
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        if (op === "set") {
+          setCalls++;
+          storedCipher = String(body.answer);
+          return jsonResp({ cache_id: CID_A, stored: true, etag: "aa".repeat(32), revision: 1 });
+        }
+        return jsonResp({
+          cache_id: CID_A,
+          encrypted: true,
+          candidates: storedCipher
+            ? [
+                {
+                  question: "Q?",
+                  answer: storedCipher,
+                  etag: "aa".repeat(32),
+                  revision: 1,
+                  probability: 1,
+                  matched_by: "exact_text",
+                },
+              ]
+            : [],
+        });
+      },
+    });
+    await clientA.cache(CID_A).bundle("docs", "v1").set("Q?", "encrypted-by-A");
+    expect(setCalls).toBe(1);
+
+    const clientB = new SemcacheClient({
+      endpoint: "http://localhost:8080",
+      keyring: ringB,
+      fetch: async (input) => {
+        const op = String(input).split("/").pop()!;
+        if (op === "set") {
+          setCalls++;
+          return jsonResp({ cache_id: CID_A, stored: true, etag: "bb".repeat(32), revision: 2 });
+        }
+        return jsonResp({
+          cache_id: CID_A,
+          encrypted: true,
+          candidates: [
+            {
+              question: "Q?",
+              answer: storedCipher,
+              etag: "aa".repeat(32),
+              revision: 1,
+              probability: 1,
+              matched_by: "exact_text",
+            },
+          ],
+        });
+      },
+    });
+
+    const out = await clientB.cache(CID_A).bundle("docs", "v1").getOrSet("Q?", async () => ({
+      answer: "live-from-B",
+    }));
+    expect(out.hit).toBe(false);
+    expect(out.answer).toBe("live-from-B");
+    if (!out.hit) {
+      expect(out.stored).toBe(false);
+      expect(out.degraded).toBe(true);
+      expect(out.undecryptableCount).toBe(1);
+      expect(out.degradeError?.kind).toBe("invalid_input");
+    }
+    expect(setCalls).toBe(1);
+  });
 });

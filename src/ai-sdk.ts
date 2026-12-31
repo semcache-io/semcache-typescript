@@ -1,4 +1,10 @@
-import { BundleHandle, CacheHandle, validateCacheMode } from "./porcelain.js";
+import {
+  BundleHandle,
+  CacheHandle,
+  invokeWaitUntil,
+  undecryptableKeyError,
+  validateCacheMode,
+} from "./porcelain.js";
 import {
   DEFAULT_BUNDLE_VERSION,
   MAX_QUESTION_CHARS,
@@ -71,6 +77,7 @@ export interface AiSdkCallOptions {
   responseFormat?: AiSdkResponseFormat;
   tools?: ReadonlyArray<unknown>;
   toolChoice?: unknown;
+  stopSequences?: ReadonlyArray<string>;
   abortSignal?: AbortSignal;
   providerOptions?: Record<string, unknown>;
 }
@@ -171,6 +178,7 @@ export interface SemcacheAiSdkMissEvent {
   stored: boolean;
   degraded: boolean;
   skippedReason?: string;
+  undecryptableCount?: number;
   lookupLatencyMs?: number;
   degradeError?: SemcacheError;
   storeError?: SemcacheError;
@@ -506,6 +514,7 @@ interface EffectiveCallContext {
   bundleVersion: string;
   question: string;
   autoExtracted: boolean;
+  hasStrictFormatOrTools: boolean;
   mode: CacheMode;
   expireInSeconds?: number;
   expireAt?: Date | string;
@@ -599,16 +608,24 @@ export function semcacheMiddleware<TSpec extends SemcacheMiddlewareSpecVersion =
         suffixParts.push(`sys=${sysHash}`);
       }
     }
-    if (params.responseFormat?.type === "json") {
+    const hasJsonFormat = params.responseFormat?.type === "json";
+    if (hasJsonFormat) {
       const formatHash = await shortSha256Hex(canonicalJson(params.responseFormat));
       suffixParts.push(`json=${formatHash}`);
     }
-    if (Array.isArray(params.tools) && params.tools.length > 0) {
+    const hasTools = Array.isArray(params.tools) && params.tools.length > 0;
+    if (hasTools) {
       const toolsHash = await shortSha256Hex(
         canonicalJson({ tools: params.tools, toolChoice: params.toolChoice ?? null }),
       );
       suffixParts.push(`tools=${toolsHash}`);
     }
+    const hasStopSequences = Array.isArray(params.stopSequences) && params.stopSequences.length > 0;
+    if (hasStopSequences) {
+      const stopHash = await shortSha256Hex(canonicalJson(params.stopSequences));
+      suffixParts.push(`stop=${stopHash}`);
+    }
+    const hasStrictFormatOrTools = hasJsonFormat || hasTools || hasStopSequences;
 
     const bundleVersion =
       suffixParts.length > 0 ? `${baseVersion}|${suffixParts.join("|")}` : baseVersion;
@@ -650,6 +667,7 @@ export function semcacheMiddleware<TSpec extends SemcacheMiddlewareSpecVersion =
       bundleVersion,
       question,
       autoExtracted,
+      hasStrictFormatOrTools,
       mode,
       expireInSeconds,
       expireAt,
@@ -662,7 +680,15 @@ export function semcacheMiddleware<TSpec extends SemcacheMiddlewareSpecVersion =
     ctx: EffectiveCallContext,
     signal?: AbortSignal,
   ): Promise<
-    | { ok: true; candidate?: Candidate; latencyMs: number }
+    | {
+        ok: true;
+        candidate?: Candidate;
+        servedBundleId?: string;
+        servedBundleVersion?: string;
+        versionMismatch?: boolean;
+        undecryptableCount: number;
+        latencyMs: number;
+      }
     | { ok: false; error: SemcacheError; latencyMs: number }
   > {
     const started = nowMs();
@@ -680,9 +706,19 @@ export function semcacheMiddleware<TSpec extends SemcacheMiddlewareSpecVersion =
           signal,
         },
       );
+      const rawCandidate = res.candidates[0];
+      const versionMismatch =
+        rawCandidate !== undefined &&
+        ctx.hasStrictFormatOrTools &&
+        res.servedBundleVersion !== undefined &&
+        res.servedBundleVersion !== ctx.bundleVersion;
       return {
         ok: true,
-        candidate: res.candidates[0],
+        candidate: versionMismatch ? undefined : rawCandidate,
+        servedBundleId: res.servedBundleId,
+        servedBundleVersion: res.servedBundleVersion,
+        versionMismatch,
+        undecryptableCount: res.undecryptableCount ?? 0,
         latencyMs: Math.max(0, Math.round(nowMs() - started)),
       };
     } catch (err) {
@@ -758,8 +794,8 @@ export function semcacheMiddleware<TSpec extends SemcacheMiddlewareSpecVersion =
     if (lookup.candidate) {
       const event: ObserveEvent = {
         cacheId: cacheHandle.cacheId,
-        bundleId: params.ctx.bundleId,
-        bundleVersion: params.ctx.bundleVersion,
+        bundleId: lookup.servedBundleId ?? params.ctx.bundleId,
+        bundleVersion: lookup.servedBundleVersion ?? params.ctx.bundleVersion,
         question: params.ctx.question,
         hit: true,
         liveAnswer,
@@ -774,6 +810,42 @@ export function semcacheMiddleware<TSpec extends SemcacheMiddlewareSpecVersion =
         lookupLatencyMs: lookup.latencyMs,
       };
       if (params.skippedReason !== undefined) event.skippedReason = params.skippedReason;
+      await safeInvoke(onObserve, event);
+      return;
+    }
+
+    if (lookup.undecryptableCount > 0) {
+      const event: ObserveEvent = {
+        cacheId: cacheHandle.cacheId,
+        bundleId: params.ctx.bundleId,
+        bundleVersion: params.ctx.bundleVersion,
+        question: params.ctx.question,
+        hit: false,
+        liveAnswer,
+        stored: false,
+        degraded: true,
+        lookupLatencyMs: lookup.latencyMs,
+        skippedReason: "undecryptable_match",
+        undecryptableCount: lookup.undecryptableCount,
+        degradeError: undecryptableKeyError(lookup.undecryptableCount),
+      };
+      await safeInvoke(onObserve, event);
+      return;
+    }
+
+    if (lookup.versionMismatch) {
+      const event: ObserveEvent = {
+        cacheId: cacheHandle.cacheId,
+        bundleId: params.ctx.bundleId,
+        bundleVersion: params.ctx.bundleVersion,
+        question: params.ctx.question,
+        hit: false,
+        liveAnswer,
+        stored: false,
+        degraded: false,
+        lookupLatencyMs: lookup.latencyMs,
+        skippedReason: "version_mismatch_locked",
+      };
       await safeInvoke(onObserve, event);
       return;
     }
@@ -816,7 +888,7 @@ export function semcacheMiddleware<TSpec extends SemcacheMiddlewareSpecVersion =
   function scheduleOrAwait(work: () => Promise<void>): Promise<void> | void {
     const promise = work().catch(() => {});
     if (waitUntil) {
-      waitUntil(promise);
+      invokeWaitUntil(waitUntil, promise);
       return;
     }
     return promise;
@@ -865,6 +937,7 @@ export function semcacheMiddleware<TSpec extends SemcacheMiddlewareSpecVersion =
       const started = nowMs();
       let degraded = false;
       let degradeError: SemcacheError | undefined;
+      let undecryptableCount: number | undefined;
       let lookupSkippedReason: string | undefined;
       let lookupLatencyMs: number | undefined;
 
@@ -884,17 +957,24 @@ export function semcacheMiddleware<TSpec extends SemcacheMiddlewareSpecVersion =
         );
         lookupLatencyMs = Math.max(0, Math.round(nowMs() - started));
         const best = res.candidates[0];
-        if (best) {
+        const versionMismatch =
+          best !== undefined &&
+          ctx.hasStrictFormatOrTools &&
+          res.servedBundleVersion !== undefined &&
+          res.servedBundleVersion !== ctx.bundleVersion;
+        if (best && !versionMismatch) {
+          const servedBundleId = res.servedBundleId ?? ctx.bundleId;
+          const servedBundleVersion = res.servedBundleVersion ?? ctx.bundleVersion;
           const providerMetadata = buildHitProviderMetadata({
             cacheId: cacheHandle.cacheId,
-            bundleId: ctx.bundleId,
-            bundleVersion: ctx.bundleVersion,
+            bundleId: servedBundleId,
+            bundleVersion: servedBundleVersion,
             candidate: best,
           });
           await safeInvoke(options.onHit, {
             cacheId: cacheHandle.cacheId,
-            bundleId: ctx.bundleId,
-            bundleVersion: ctx.bundleVersion,
+            bundleId: servedBundleId,
+            bundleVersion: servedBundleVersion,
             question: ctx.question,
             answer: best.answer,
             matchedQuestion: best.question,
@@ -912,6 +992,14 @@ export function semcacheMiddleware<TSpec extends SemcacheMiddlewareSpecVersion =
             providerMetadata,
             warnings: [],
           } as unknown as TResult;
+        }
+        if (versionMismatch) {
+          lookupSkippedReason = "version_mismatch_locked";
+        } else if ((res.undecryptableCount ?? 0) > 0) {
+          undecryptableCount = res.undecryptableCount;
+          degraded = true;
+          degradeError = undecryptableKeyError(res.undecryptableCount ?? 0);
+          lookupSkippedReason = "undecryptable_match";
         }
       } catch (err) {
         lookupLatencyMs = Math.max(0, Math.round(nowMs() - started));
@@ -947,6 +1035,7 @@ export function semcacheMiddleware<TSpec extends SemcacheMiddlewareSpecVersion =
             stored: false,
             degraded,
             skippedReason: lookupSkippedReason ?? extracted.skippedReason,
+            undecryptableCount,
             lookupLatencyMs,
             degradeError,
             operation: "generate",
@@ -992,6 +1081,7 @@ export function semcacheMiddleware<TSpec extends SemcacheMiddlewareSpecVersion =
       let shadowLookupPromise: ReturnType<typeof runShadowLookup> | undefined;
       let degraded = false;
       let degradeError: SemcacheError | undefined;
+      let undecryptableCount: number | undefined;
       let lookupSkippedReason: string | undefined;
       let lookupLatencyMs: number | undefined;
 
@@ -1015,17 +1105,24 @@ export function semcacheMiddleware<TSpec extends SemcacheMiddlewareSpecVersion =
           );
           lookupLatencyMs = Math.max(0, Math.round(nowMs() - started));
           const best = res.candidates[0];
-          if (best) {
+          const versionMismatch =
+            best !== undefined &&
+            ctx.hasStrictFormatOrTools &&
+            res.servedBundleVersion !== undefined &&
+            res.servedBundleVersion !== ctx.bundleVersion;
+          if (best && !versionMismatch) {
+            const servedBundleId = res.servedBundleId ?? ctx.bundleId;
+            const servedBundleVersion = res.servedBundleVersion ?? ctx.bundleVersion;
             const providerMetadata = buildHitProviderMetadata({
               cacheId: cacheHandle.cacheId,
-              bundleId: ctx.bundleId,
-              bundleVersion: ctx.bundleVersion,
+              bundleId: servedBundleId,
+              bundleVersion: servedBundleVersion,
               candidate: best,
             });
             await safeInvoke(options.onHit, {
               cacheId: cacheHandle.cacheId,
-              bundleId: ctx.bundleId,
-              bundleVersion: ctx.bundleVersion,
+              bundleId: servedBundleId,
+              bundleVersion: servedBundleVersion,
               question: ctx.question,
               answer: best.answer,
               matchedQuestion: best.question,
@@ -1042,6 +1139,14 @@ export function semcacheMiddleware<TSpec extends SemcacheMiddlewareSpecVersion =
                 providerMetadata,
               }),
             } as unknown as TResult;
+          }
+          if (versionMismatch) {
+            lookupSkippedReason = "version_mismatch_locked";
+          } else if ((res.undecryptableCount ?? 0) > 0) {
+            undecryptableCount = res.undecryptableCount;
+            degraded = true;
+            degradeError = undecryptableKeyError(res.undecryptableCount ?? 0);
+            lookupSkippedReason = "undecryptable_match";
           }
         } catch (err) {
           lookupLatencyMs = Math.max(0, Math.round(nowMs() - started));
@@ -1146,6 +1251,7 @@ export function semcacheMiddleware<TSpec extends SemcacheMiddlewareSpecVersion =
                 stored: false,
                 degraded,
                 skippedReason: lookupSkippedReason ?? skippedReason,
+                undecryptableCount,
                 lookupLatencyMs,
                 degradeError,
                 operation: "stream",

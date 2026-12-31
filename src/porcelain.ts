@@ -266,6 +266,30 @@ export async function runDeleteBundles(
   return results;
 }
 
+export function invokeWaitUntil(
+  waitUntil: WaitUntilFn | undefined,
+  promise: Promise<unknown>,
+): boolean {
+  if (!waitUntil) {
+    return false;
+  }
+  try {
+    waitUntil(promise);
+    return true;
+  } catch {
+    void promise.catch(() => {});
+    return false;
+  }
+}
+
+export function undecryptableKeyError(count: number): SemcacheError {
+  return new SemcacheError({
+    kind: "invalid_input",
+    status: 400,
+    detail: `Semcache matched ${count} encrypted candidate(s) that could not be decrypted with the configured keyring; skipping write to avoid overwriting existing ciphertext.`,
+  });
+}
+
 function nowMs(): number {
   return typeof globalThis.performance?.now === "function"
     ? globalThis.performance.now()
@@ -330,7 +354,7 @@ export async function runGetOrSet(params: {
         skippedReason: "question_too_long",
       };
       if (opts?.waitUntil) {
-        opts.waitUntil(safeInvokeOnObserve(opts?.onObserve, event));
+        invokeWaitUntil(opts.waitUntil, safeInvokeOnObserve(opts?.onObserve, event));
         return { hit: false, degraded: false, answer: produced.answer, stored: false };
       }
       await safeInvokeOnObserve(opts?.onObserve, event);
@@ -349,7 +373,14 @@ export async function runGetOrSet(params: {
     const lookupStarted = nowMs();
 
     type ShadowLookupResult =
-      | { ok: true; candidate?: Candidate; latencyMs: number }
+      | {
+          ok: true;
+          candidate?: Candidate;
+          servedBundleId?: string;
+          servedBundleVersion?: string;
+          undecryptableCount: number;
+          latencyMs: number;
+        }
       | { ok: false; error: SemcacheError; latencyMs: number };
 
     const shadowLookupPromise: Promise<ShadowLookupResult> = client
@@ -373,6 +404,9 @@ export async function runGetOrSet(params: {
         (res): ShadowLookupResult => ({
           ok: true,
           candidate: res.candidates[0],
+          servedBundleId: res.servedBundleId,
+          servedBundleVersion: res.servedBundleVersion,
+          undecryptableCount: res.undecryptableCount ?? 0,
           latencyMs: Math.max(0, Math.round(nowMs() - lookupStarted)),
         }),
         (err): ShadowLookupResult => ({
@@ -417,8 +451,8 @@ export async function runGetOrSet(params: {
       if (lookup.candidate) {
         const event: ObserveEvent = {
           cacheId,
-          bundleId: req.bundleId,
-          bundleVersion: effectiveVersion,
+          bundleId: lookup.servedBundleId ?? req.bundleId,
+          bundleVersion: lookup.servedBundleVersion ?? effectiveVersion,
           question: sanitizedQuestion,
           hit: true,
           liveAnswer: produced.answer,
@@ -431,6 +465,25 @@ export async function runGetOrSet(params: {
           stored: false,
           degraded: false,
           lookupLatencyMs: lookup.latencyMs,
+        };
+        await safeInvokeOnObserve(opts?.onObserve, event);
+        return event;
+      }
+
+      if (lookup.undecryptableCount > 0) {
+        const event: ObserveEvent = {
+          cacheId,
+          bundleId: req.bundleId,
+          bundleVersion: effectiveVersion,
+          question: sanitizedQuestion,
+          hit: false,
+          liveAnswer: produced.answer,
+          stored: false,
+          degraded: true,
+          lookupLatencyMs: lookup.latencyMs,
+          skippedReason: "undecryptable_match",
+          undecryptableCount: lookup.undecryptableCount,
+          degradeError: undecryptableKeyError(lookup.undecryptableCount),
         };
         await safeInvokeOnObserve(opts?.onObserve, event);
         return event;
@@ -498,7 +551,7 @@ export async function runGetOrSet(params: {
 
     if (opts?.waitUntil) {
       const bg = finalizeShadow().catch(() => {});
-      opts.waitUntil(bg);
+      invokeWaitUntil(opts.waitUntil, bg);
       return {
         hit: false,
         degraded: false,
@@ -517,6 +570,9 @@ export async function runGetOrSet(params: {
     };
     if (observed.etag !== undefined && !observed.hit) outcome.etag = observed.etag;
     if (observed.revision !== undefined && !observed.hit) outcome.revision = observed.revision;
+    if (observed.undecryptableCount !== undefined) {
+      outcome.undecryptableCount = observed.undecryptableCount;
+    }
     if (observed.degradeError !== undefined) outcome.degradeError = observed.degradeError;
     if (observed.storeError !== undefined) outcome.storeError = observed.storeError;
     return outcome;
@@ -524,6 +580,7 @@ export async function runGetOrSet(params: {
 
   let degraded = false;
   let degradeError: SemcacheError | undefined;
+  let undecryptableCount = 0;
 
   try {
     const res = await client.get(
@@ -588,7 +645,7 @@ export async function runGetOrSet(params: {
           }
         })();
         if (opts?.waitUntil) {
-          opts.waitUntil(stageTask);
+          invokeWaitUntil(opts.waitUntil, stageTask);
         } else {
           void stageTask;
         }
@@ -604,6 +661,11 @@ export async function runGetOrSet(params: {
         matchedBy: best.matchedBy,
       };
     }
+    if ((res.undecryptableCount ?? 0) > 0) {
+      undecryptableCount = res.undecryptableCount ?? 0;
+      degraded = true;
+      degradeError = undecryptableKeyError(undecryptableCount);
+    }
   } catch (err) {
     if (!(err instanceof SemcacheError) || !err.isDegradable() || signal?.aborted) {
       throw err;
@@ -615,13 +677,17 @@ export async function runGetOrSet(params: {
   const produced = await produce();
   const cacheable = produced.cacheable ?? true;
   if (degraded) {
-    return {
+    const out: Extract<GetOrSetOutcome, { hit: false }> = {
       hit: false,
       degraded: true,
       answer: produced.answer,
       stored: false,
       degradeError,
     };
+    if (undecryptableCount > 0) {
+      out.undecryptableCount = undecryptableCount;
+    }
+    return out;
   }
   if (!cacheable || typeof produced.answer !== "string" || produced.answer.trim().length === 0) {
     return {
@@ -678,7 +744,7 @@ export async function runGetOrSet(params: {
 
   if (opts?.waitUntil) {
     const bg = performBestEffortStore().catch(() => {});
-    opts.waitUntil(bg);
+    invokeWaitUntil(opts.waitUntil, bg);
     return {
       hit: false,
       degraded: false,
@@ -1176,6 +1242,11 @@ export class BundleHandle {
     );
   }
 
+  /**
+   * Replace bundle-level catalog metadata (`title`, `description`, `tags`, `ownerTeam` — all four
+   * fields are replaced together; omitted fields clear existing values) and/or update version-level
+   * metadata (`versionLabel`, `changeNote`, `documents`).
+   */
   upsertMetadata(opts: BundleUpsertMetadataOptions): Promise<BundleMetadataResponse> {
     return this.cache.upsertBundleMetadata(
       {

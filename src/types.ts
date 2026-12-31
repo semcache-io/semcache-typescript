@@ -130,6 +130,8 @@ export interface ObserveEvent {
   lookupLatencyMs?: number;
   /** Reason caching/storing was skipped (for example, non-stop finish reason or blank output). */
   skippedReason?: string;
+  /** Count of encrypted lookup candidates that could not be decrypted with the active keyring. */
+  undecryptableCount?: number;
   degradeError?: SemcacheError;
   storeError?: SemcacheError;
 }
@@ -451,6 +453,12 @@ export interface DiffResponse {
   undecryptableCount?: number;
 }
 
+/**
+ * Request body for `POST /v1/caches/{cache_id}/bundles/metadata`.
+ *
+ * Bundle catalog fields (`title`, `description`, `tags`, `ownerTeam`) are replaced together
+ * as a complete record; omitting a catalog field clears its existing value.
+ */
 export interface UpsertBundleMetadataRequest {
   bundleId: string;
   title?: string;
@@ -735,7 +743,9 @@ export type GetOrSetOutcome =
       stored: boolean;
       etag?: string;
       revision?: number;
-      /** Present when `degraded` is `true` because cache lookup failed with a degradable error. */
+      /** Count of encrypted lookup candidates that could not be decrypted with the active keyring. */
+      undecryptableCount?: number;
+      /** Present when `degraded` is `true` because cache lookup failed with a degradable error or undecryptable match. */
       degradeError?: SemcacheError;
       /** Present when storing the produced answer failed with a `SemcacheError`. */
       storeError?: SemcacheError;
